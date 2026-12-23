@@ -1,0 +1,283 @@
+import io
+import os
+
+import numpy as np
+import pandas as pd
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+
+from app.agents.data_correction_agent import run_data_correction_agent
+from app.agents.duplicate_agent import run_duplicate_agent
+from app.core.config import get_settings
+from app.core.security import get_verified_firebase_claims
+from app.database.base import Base
+from app.database.connection import get_db
+from app.main import app
+
+
+@pytest.fixture()
+def dup_client(tmp_path, monkeypatch):
+    upload_dir = tmp_path / "uploads"
+    cleaned_dir = tmp_path / "cleaned"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    cleaned_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("UPLOAD_DIR", str(upload_dir))
+    monkeypatch.setenv("CLEANED_DIR", str(cleaned_dir))
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    get_settings.cache_clear()
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    claims = {"uid": "uid-dup-test", "email": "dup@dataguard.ai", "name": "Dup Tester"}
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_verified_firebase_claims] = lambda: claims
+
+    with TestClient(app) as client:
+        yield client, upload_dir, cleaned_dir
+
+    app.dependency_overrides.clear()
+    Base.metadata.drop_all(bind=engine)
+    get_settings.cache_clear()
+
+
+def test_exact_and_repeated_id_conflicting_values():
+    df = pd.DataFrame(
+        {
+            "customer_id": [101, 102, 101, 103],
+            "name": ["Alice", "Bob", "Alice", "Charlie"],
+            "city": ["Pune", "Mumbai", "Pune", "Delhi"],
+        }
+    )
+    # Exact duplicate: Row 1 and Row 3
+    res = run_duplicate_agent(df)
+    assert res["exact_duplicate_count"] == 1
+    exact_groups = [g for g in res["duplicate_groups"] if g["duplicate_type"] == "exact_duplicate"]
+    assert len(exact_groups) == 1
+    assert exact_groups[0]["row_numbers"] == [1, 3]
+    assert exact_groups[0]["recommended_action"] == "keep_one_remove_duplicates"
+    assert exact_groups[0]["requires_manual_review"] is False
+
+    # Repeated customer_id with conflicting city/amount must trigger manual_review
+    df_conflict = pd.DataFrame(
+        {
+            "customer_id": [201, 202, 201],
+            "name": ["Alice", "Bob", "Alice"],
+            "city": ["Pune", "Delhi", "Mumbai"],
+            "spend": [500, 900, 1200],
+        }
+    )
+    res_conf = run_duplicate_agent(df_conflict)
+    key_groups = [g for g in res_conf["duplicate_groups"] if g["duplicate_type"] == "key_based_duplicate"]
+    assert len(key_groups) == 1
+    grp = key_groups[0]
+    assert grp["matching_columns"] == ["customer_id"]
+    assert sorted(grp["conflicting_columns"]) == ["city", "spend"]
+    assert grp["recommended_action"] == "manual_review"
+    assert grp["can_safe_merge"] is False
+    assert grp["requires_manual_review"] is True
+
+
+def test_duplicate_emails_and_phone_normalization():
+    df = pd.DataFrame(
+        {
+            "email": ["  Rahul@Gmail.com ", "other@x.com", "rahul@gmail.com"],
+            "phone": ["+91 98765 43210", "8888811111", "98765-43210"],
+            "city": ["Pune", "Mumbai", "Pune"],
+        }
+    )
+    res = run_duplicate_agent(df)
+    key_groups = [g for g in res["duplicate_groups"] if g["duplicate_type"] == "key_based_duplicate"]
+    assert len(key_groups) == 1
+    grp = key_groups[0]
+    assert grp["row_numbers"] == [1, 3]
+    assert grp["conflicting_columns"] == []
+
+
+def test_fuzzy_name_case_whitespace_and_distinct_people_guard():
+    # Corroborated near-duplicates: "Rahul Sharma" vs "Rahul S.", "Mumb ai" vs "Mumbai", whitespace email
+    df_near = pd.DataFrame(
+        {
+            "customer_name": ["Rahul Sharma", "Rahul S.", "Anita Rao"],
+            "email": [" rahul@gmail.com ", "rahul@gmail.com", "anita@corp.com"],
+            "city": ["Mumb ai", "Mumbai", "Pune"],
+        }
+    )
+    # Without auto email key taking precedence, test fuzzy explicitly by removing key or running explicit composite/fuzzy
+    # When key_columns is restricted to ['city'] (no key collision on unique city values after typo split),
+    # RapidFuzz matches customer_name + email + city!
+    res_near = run_duplicate_agent(df_near, duplicate_columns=["city"], similarity_threshold=0.80)
+    near_groups = [g for g in res_near["duplicate_groups"] if g["duplicate_type"] == "near_duplicate"]
+    assert len(near_groups) == 1
+    ng = near_groups[0]
+    assert ng["row_numbers"] == [1, 2]
+    assert ng["similarity_score"] >= 0.80
+    assert ng["requires_manual_review"] is True
+    assert ng["recommended_action"] == "manual_review"
+
+    # Case + whitespace typo ("Pune" vs "pune", "Mumb ai" vs "Mumbai") in location/text fields
+    df_city = pd.DataFrame(
+        {
+            "name": ["Meera Nair", "Meera Nair"],
+            "city": ["Mumb ai", "Mumbai"],
+            "address": ["12 MG Road", "12 mg road "],
+        }
+    )
+    res_city = run_duplicate_agent(df_city, similarity_threshold=0.85)
+    assert res_city["total_duplicate_groups"] >= 1
+
+    # Similar/identical names belonging to DIFFERENT people must NOT be grouped or merged!
+    df_distinct = pd.DataFrame(
+        {
+            "customer_name": ["Rahul Sharma", "Rahul Sharma"],
+            "email": ["rahul.sales@acme.com", "rahul.dev@beta.org"],
+            "phone": ["9811100001", "9822200002"],
+            "address": ["10 Park St, Pune", "99 Brigade Rd, Bengaluru"],
+        }
+    )
+    res_distinct = run_duplicate_agent(df_distinct, similarity_threshold=0.75)
+    assert res_distinct["total_duplicate_groups"] == 0
+
+
+def test_composite_key_matching_product_and_employee():
+    df = pd.DataFrame(
+        {
+            "product_name": ["Wireless Mouse", "Mechanical Keyboard", "wireless mouse "],
+            "category": ["Accessories", "Peripherals", "accessories"],
+            "sku": ["WM-100", "MK-200", "wm-100"],
+            "price": [999, 2999, np.nan],
+        }
+    )
+    res = run_duplicate_agent(df, composite_columns=["product_name", "category", "sku"])
+    comp_groups = [g for g in res["duplicate_groups"] if g["duplicate_type"] == "composite_key_duplicate"]
+    assert len(comp_groups) == 1
+    cg = comp_groups[0]
+    assert cg["row_numbers"] == [1, 3]
+    assert cg["matching_columns"] == ["product_name", "category", "sku"]
+    assert cg["conflicting_columns"] == []
+    assert cg["can_safe_merge"] is True
+    assert cg["merged_preview"]["price"] == 999
+
+
+def test_api_merge_conflicts_rejected_duplicates_immutability_and_validation(dup_client):
+    client, upload_dir, cleaned_dir = dup_client
+    raw_csv = (
+        "customer_id,customer_name,email,phone,city\n"
+        "101,Alice Ray,alice@x.com,+91 98765 00001,Pune\n"
+        "101,Alice Ray,alice@x.com,+91 98765 00001,Pune\n"
+        "102,Bob Stone,bob@x.com,,Mumbai\n"
+        "102,Bob Stone,,9876500002,Mumbai\n"
+        "103,Carl Vance,carl@x.com,9876500003,Delhi\n"
+        "103,Carl Vance,carl@x.com,9876500003,Chennai\n"
+        "104,Rahul Sharma,rahul1@a.com,9811111111,Pune\n"
+        "105,Rahul Sharma,rahul2@b.com,9822222222,Kolkata\n"
+    ).encode("utf-8")
+
+    up = client.post("/api/datasets/upload", files={"file": ("clients.csv", io.BytesIO(raw_csv), "text/csv")})
+    assert up.status_code == 201
+    dataset_id = up.json()["dataset"]["id"]
+    orig_bytes = next(upload_dir.glob("*.csv")).read_bytes()
+
+    start = client.post(f"/api/datasets/{dataset_id}/analyze")
+    assert start.status_code == 202
+    run_id = start.json()["run"]["id"]
+
+    res = client.get(f"/api/analysis/{run_id}/results").json()
+    dup_suggs = [s for s in res["suggestions"] if s["issue_category"] == "duplicate"]
+    groups_by_id = {s["evidence"]["group_id"]: s for s in dup_suggs}
+
+    # Group check:
+    # - Exact dup rows [1, 2]
+    # - Complementary key dup rows [3, 4] (102: row 3 has email, row 4 has phone -> safe merge!)
+    # - Conflicting key dup rows [5, 6] (103: Delhi vs Chennai -> conflict!)
+    # - Rahul Sharma rows [7, 8] -> distinct people, zero false grouping!
+    exact_sugg = next(s for s in dup_suggs if s["evidence"]["duplicate_type"] == "exact_duplicate")
+    assert exact_sugg["evidence"]["row_numbers"] == [1, 2]
+
+    comp_merge_sugg = next(
+        s for s in dup_suggs
+        if s["evidence"]["duplicate_type"] == "key_based_duplicate" and s["evidence"]["can_safe_merge"] is True
+    )
+    assert sorted(comp_merge_sugg["evidence"]["row_numbers"]) == [3, 4]
+
+    conflict_sugg = next(
+        s for s in dup_suggs
+        if s["evidence"]["duplicate_type"] == "key_based_duplicate" and "city" in s["evidence"]["conflicting_columns"]
+    )
+    assert sorted(conflict_sugg["evidence"]["row_numbers"]) == [5, 6]
+    assert conflict_sugg["action_type"] == "manual_review"
+
+    # Attempt unsafe auto-merge on conflicting group -> must fail with 400
+    bad_merge = client.post(
+        f"/api/analysis/{run_id}/duplicates/{conflict_sugg['evidence']['group_id']}/action",
+        json={"action": "merge_records"},
+    )
+    assert bad_merge.status_code == 400
+
+    # Mark conflicting group as not duplicate (rejected) -> keeps both rows [5, 6] untouched
+    reject_res = client.post(
+        f"/api/analysis/{run_id}/duplicates/{conflict_sugg['evidence']['group_id']}/action",
+        json={"action": "mark_not_duplicate", "notes": "Two distinct branch offices"},
+    )
+    assert reject_res.status_code == 200
+    assert reject_res.json()["suggestion"]["status"] == "rejected"
+
+    # Approve exact duplicate removal + complementary safe merge
+    assert client.post(f"/api/suggestions/{exact_sugg['id']}/decision", json={"decision": "approved"}).status_code == 200
+    merge_act = client.post(
+        f"/api/analysis/{run_id}/duplicates/{comp_merge_sugg['evidence']['group_id']}/action",
+        json={"action": "merge_records", "primary_row": 3},
+    )
+    assert merge_act.status_code == 200
+
+    # Apply approved duplicate actions onto separate cleaned export
+    apply_res = client.post(f"/api/analysis/{run_id}/apply-corrections")
+    assert apply_res.status_code == 200, apply_res.text
+    cleaned_export = apply_res.json()["cleaned_export"]
+    v_report = cleaned_export["validation_report"]
+    assert v_report["auto_correction_cycle_triggered"] is False
+
+    cleaned_path = next(cleaned_dir.glob("*.csv"))
+    df_clean = pd.read_csv(cleaned_path)
+    # 8 rows minus 1 exact copy (Row 2) minus 1 merged row (Row 4) = 6 rows
+    assert len(df_clean) == 6
+    # Merged row 102 retains BOTH email (from Row 3) AND phone (recovered from Row 4)!
+    bob_row = df_clean[df_clean["customer_id"] == 102].iloc[0]
+    assert bob_row["email"] == "bob@x.com"
+    assert str(int(bob_row["phone"])) == "9876500002"
+    # Rejected group 103 keeps BOTH Delhi and Chennai rows intact!
+    assert len(df_clean[df_clean["customer_id"] == 103]) == 2
+    # Distinct Rahul Sharma rows remain intact!
+    assert len(df_clean[df_clean["customer_name"] == "Rahul Sharma"]) == 2
+
+    # Interactive rescan endpoint on composite keys
+    rescan = client.post(
+        f"/api/analysis/{run_id}/duplicates/rescan",
+        json={
+            "key_columns": ["email"],
+            "composite_key_columns": ["customer_name", "city"],
+            "similarity_threshold": 0.88,
+        },
+    )
+    assert rescan.status_code == 200
+    assert rescan.json()["duplicate_overview"]["similarity_threshold"] == 0.88
+
+    # Original uploaded file strictly immutable
+    assert next(upload_dir.glob("*.csv")).read_bytes() == orig_bytes

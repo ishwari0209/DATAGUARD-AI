@@ -1,0 +1,108 @@
+/* 3D theme layer. Remove the import in main.jsx to undo. */
+body {
+  background:
+    radial-gradient(60rem 40rem at 10% -10%, #c7d2fe80, transparent 65%),
+    radial-gradient(50rem 35rem at 100% 10%, #a5f3fc66, transparent 65%),
+    #f5f6fc;
+  background-attachment: fixed;
+}
+.bg-canvas { background-color: transparent; }
+
+/* Hero: a moving data grid that recedes into depth */
+#home { isolation: isolate; background: linear-gradient(#fff, #eef0ff); }
+#home::after {
+  content: ""; position: absolute; z-index: -1; pointer-events: none;
+  left: -50%; right: -50%; bottom: -10%; height: 65%;
+  background-image:
+    linear-gradient(#6366f13d 1px, transparent 1px),
+    linear-gradient(90deg, #6366f13d 1px, transparent 1px);
+  background-size: 48px 48px;
+  transform: perspective(420px) rotateX(62deg);
+  transform-origin: bottom;
+  -webkit-mask-image: linear-gradient(transparent, #000 60%);
+  mask-image: linear-gradient(transparent, #000 60%);
+  animation: grid-flow 3s linear infinite;
+}
+@keyframes grid-flow { to { background-position: 0 48px, 0 0; } }
+#home h1 { text-shadow: 0 1px 0 #c7d2fe, 0 2px 0 #c7d2fe, 0 12px 24px #3730a333; }
+
+/* Hero dashboard preview floats at an angle, faces you on hover */
+#home .shadow-elevated {
+  transform: perspective(1400px) rotateX(10deg);
+  box-shadow: 0 50px 80px -30px #312e8166, 0 20px 40px -20px #0f172a40;
+  animation: float 6s ease-in-out infinite;
+}
+@keyframes float { 50% { translate: 0 -10px; } }
+
+/* Cards: layered depth, smooth tilt, light that follows the cursor */
+.rounded-2xl.border {
+  box-shadow: 0 1px 0 #fff inset, 0 2px 4px #0f172a0d, 0 18px 36px -20px #312e8159;
+  transition: transform .25s ease-out, box-shadow .25s, border-color .25s;
+}
+.rounded-2xl.border:not(#home *) { animation: rise .6s cubic-bezier(.22,1,.36,1) backwards; }
+@keyframes rise { from { opacity: 0; translate: 0 28px; scale: .96; } }
+.rounded-2xl.is-tilting {
+  border-color: #a5b4fc;
+  background-image: radial-gradient(22rem circle at var(--mx) var(--my), #818cf826, transparent 60%);
+  box-shadow: 0 30px 50px -22px #312e8173;
+}
+
+/* Raised buttons that press down */
+.bg-slate-900.rounded-xl {
+  background-image: linear-gradient(135deg, #1e1b4b, #4338ca);
+  box-shadow: 0 4px 0 #1e1b4b, 0 12px 22px -8px #4338ca99;
+  transition: translate .15s, box-shadow .15s, filter .15s;
+}
+.bg-slate-900.rounded-xl:hover:not(:disabled) { translate: 0 -2px; filter: brightness(1.15); }
+.bg-slate-900.rounded-xl:active:not(:disabled) { translate: 0 3px; box-shadow: 0 1px 0 #1e1b4b; }
+
+/* Inputs, sidebar links, icon tiles */
+input:focus { box-shadow: 0 8px 20px -10px #4f46e580, 0 0 0 3px #6366f133; }
+aside a { transition: translate .2s, background-color .2s; }
+aside a:hover { translate: 4px 0; }
+.rounded-2xl svg { transition: transform .35s cubic-bezier(.34,1.56,.64,1); }
+.rounded-2xl.is-tilting svg { transform: scale(1.12); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  #home .shadow-elevated { transform: none; }
+}
+
+/* Login, signup, forgot password */
+.min-h-screen:has(> .max-w-md h1) {
+  position: relative; isolation: isolate; overflow: hidden;
+  background: linear-gradient(135deg, #1e1b4b, #4338ca 55%, #0e7490);
+}
+.min-h-screen:has(> .max-w-md h1)::before {
+  content: ""; position: absolute; z-index: -1; left: -50%; right: -50%; bottom: 0; height: 55%;
+  background-image: linear-gradient(#a5b4fc55 1px, transparent 1px), linear-gradient(90deg, #a5b4fc55 1px, transparent 1px);
+  background-size: 48px 48px;
+  transform: perspective(420px) rotateX(62deg); transform-origin: bottom;
+  animation: grid-flow 3s linear infinite;
+}
+/* Logo, heading and links stay readable on the dark backdrop */
+.min-h-screen > .max-w-md > :not(.rounded-2xl),
+.min-h-screen > .max-w-md > :not(.rounded-2xl) :is(h1, p, a, span) { color: #fff; }
+.min-h-screen > .max-w-md > :not(.rounded-2xl) span.bg-brand-50 { color: #3730a3; }
+.min-h-screen > .max-w-md h1 { text-shadow: 0 3px 0 #312e81, 0 12px 24px #0006; }
+
+/* Form card swings in, then has a solid 3D edge */
+.min-h-screen > .max-w-md > .rounded-2xl.border {
+  box-shadow: 0 8px 0 #c7d2fe, 0 40px 70px -20px #000a;
+  animation: swing-in .8s cubic-bezier(.22,1,.36,1) backwards;
+}
+@keyframes swing-in { from { opacity: 0; transform: perspective(1000px) rotateY(-35deg) translateZ(-120px); } }
+
+/* Two floating cubes */
+.min-h-screen:has(> .max-w-md h1)::after,
+.min-h-screen > .max-w-md:has(h1)::after {
+  content: ""; position: absolute; z-index: -1; width: 80px; height: 80px; top: 14%; left: 10%;
+  border-radius: 16px; background: linear-gradient(135deg, #a5b4fc, #6366f1);
+  box-shadow: 14px 14px 0 #312e81aa;
+  animation: cube 9s ease-in-out infinite;
+}
+.min-h-screen > .max-w-md:has(h1)::after {
+  top: auto; bottom: 14%; left: auto; right: 10%;
+  background: linear-gradient(135deg, #a5f3fc, #06b6d4); animation-delay: -4.5s;
+}
+@keyframes cube { 50% { translate: 0 -30px; rotate: 45deg; } }

@@ -1,0 +1,92 @@
+import api from './api';
+
+export async function fetchCurrentUser(customHeaders = {}) {
+  const response = await api.get('/users/me', { headers: customHeaders });
+  return response.data;
+}
+
+export async function uploadDataset(file, onUploadProgress) {
+  const formData = new FormData();
+  formData.append('file', file);
+
+  const response = await api.post('/datasets/upload', formData, {
+    headers: {
+      'Content-Type': 'multipart/form-data',
+    },
+    onUploadProgress: (progressEvent) => {
+      if (onUploadProgress && progressEvent.total) {
+        const percent = Math.round(
+          (progressEvent.loaded * 100) / progressEvent.total
+        );
+        onUploadProgress(percent);
+      }
+    },
+  });
+  return response.data;
+}
+
+export async function listDatasets({
+  search = '',
+  date_filter = 'all',
+  sort_by = 'created_at',
+  sort_order = 'desc',
+} = {}) {
+  const params = { date_filter, sort_by, sort_order };
+  if (search?.trim()) {
+    params.search = search.trim();
+  }
+  const response = await api.get('/datasets', { params });
+  return response.data;
+}
+
+export async function getDatasetDetail(datasetId) {
+  const response = await api.get(`/datasets/${datasetId}`);
+  return response.data;
+}
+
+export async function getDatasetPreview(datasetId, limit = 20) {
+  const response = await api.get(`/datasets/${datasetId}/preview`, {
+    params: { limit },
+  });
+  return response.data;
+}
+
+export async function deleteDataset(datasetId) {
+  const response = await api.delete(`/datasets/${datasetId}`);
+  return response.data;
+}
+
+export async function getDatasetColumns(datasetId) {
+  const response = await api.get(`/datasets/${datasetId}/columns`);
+  return response.data;
+}
+
+export async function getValidationRules(datasetId) {
+  const response = await api.get(`/datasets/${datasetId}/rules`);
+  return response.data;
+}
+
+export async function suggestValidationRules(datasetId) {
+  const response = await api.post(`/datasets/${datasetId}/rules/suggest`);
+  return response.data;
+}
+
+export async function createCustomValidationRule(datasetId, payload) {
+  const response = await api.post(`/datasets/${datasetId}/rules`, payload);
+  return response.data;
+}
+
+export async function updateValidationRule(datasetId, ruleId, payload) {
+  const response = await api.put(`/datasets/${datasetId}/rules/${ruleId}`, payload);
+  return response.data;
+}
+
+export async function deleteValidationRule(datasetId, ruleId) {
+  const response = await api.delete(`/datasets/${datasetId}/rules/${ruleId}`);
+  return response.data;
+}
+
+export async function checkApiHealth() {
+  const response = await api.get('/health');
+  return response.data;
+}
