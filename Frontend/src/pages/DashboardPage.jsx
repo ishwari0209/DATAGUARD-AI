@@ -31,8 +31,7 @@ import {
   TableSkeleton,
 } from '../components/common/MotionPrimitives';
 import { useAuth } from '../context/AuthContext';
-import { listAllAnalyses } from '../services/analysisService';
-import { listDatasets } from '../services/datasetService';
+import { listUnifiedAnalyses, listUnifiedDatasets } from '../services/datasetService';
 import { extractApiError } from '../services/api';
 import { formatBytes, formatDate, formatNumber } from '../utils/formatters';
 
@@ -64,8 +63,8 @@ export default function DashboardPage() {
       setError('');
       try {
         const [data, runs] = await Promise.all([
-          listDatasets({ sort_by: 'created_at', sort_order: 'desc' }),
-          listAllAnalyses().catch(() => []),
+          listUnifiedDatasets({ sort_by: 'created_at', sort_order: 'desc' }),
+          listUnifiedAnalyses().catch(() => []),
         ]);
         if (!active) return;
         setDatasets(data.datasets || []);
@@ -396,14 +395,25 @@ export default function DashboardPage() {
                 </thead>
                 <tbody className="divide-y divide-slate-100 bg-white">
                   {recentDatasets.map((ds) => (
-                    <tr key={ds.id} className="transition-colors hover:bg-[#F5FAFF]">
+                    <tr key={ds.uid || ds.id} className="transition-colors hover:bg-[#F5FAFF]">
                       <td className="whitespace-nowrap px-6 py-3.5 font-medium text-[#101828]">
                         <Link
-                          to={`/datasets/${ds.id}`}
+                          to={ds.preview_path || `/datasets/${ds.id}`}
                           className="inline-flex items-center gap-2.5 hover:text-sky-700"
                         >
                           <FileSpreadsheet className="h-4 w-4 text-sky-500" />
                           <span>{ds.filename}</span>
+                          {ds.dataset_type && (
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                                ds.dataset_type === 'text'
+                                  ? 'bg-indigo-50 text-indigo-700'
+                                  : 'bg-[#EAF6FF] text-sky-700'
+                              }`}
+                            >
+                              {ds.dataset_type}
+                            </span>
+                          )}
                         </Link>
                       </td>
                       <td className="whitespace-nowrap px-4 py-3.5 text-ink-muted">
@@ -413,19 +423,19 @@ export default function DashboardPage() {
                         {formatBytes(ds.file_size)}
                       </td>
                       <td className="whitespace-nowrap px-4 py-3.5 font-mono text-ink-muted">
-                        {formatNumber(ds.total_rows)}
+                        {formatNumber(ds.record_count ?? ds.total_rows)}
                       </td>
                       <td className="whitespace-nowrap px-4 py-3.5 font-mono text-ink-muted">
-                        {formatNumber(ds.total_columns)}
+                        {formatNumber(ds.column_count ?? ds.total_columns)}
                       </td>
                       <td className="whitespace-nowrap px-4 py-3.5">
                         <span className="inline-flex items-center rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium capitalize text-emerald-700">
-                          {ds.upload_status}
+                          {(ds.analysis_status || ds.upload_status || 'validated').replace(/_/g, ' ')}
                         </span>
                       </td>
                       <td className="whitespace-nowrap px-6 py-3.5 text-right">
                         <Link
-                          to={`/datasets/${ds.id}`}
+                          to={ds.preview_path || `/datasets/${ds.id}`}
                           className="font-semibold text-sky-700 hover:text-sky-800"
                         >
                           Preview

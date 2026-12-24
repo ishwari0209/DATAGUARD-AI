@@ -7,7 +7,7 @@ from typing import List, Optional, Tuple
 from fastapi import HTTPException, status
 from openpyxl import load_workbook
 
-ALLOWED_EXTENSIONS = {"csv", "xlsx"}
+ALLOWED_EXTENSIONS = {"csv", "xlsx", "xls"}
 UNNAMED_PATTERN = re.compile(r"^Unnamed:\s*\d+$", re.IGNORECASE)
 
 # Common binary magic headers to reject when disguised as CSV
@@ -49,7 +49,7 @@ def extract_and_validate_extension(filename: str) -> str:
     ext = Path(filename).suffix.lower().lstrip(".")
     if ext not in ALLOWED_EXTENSIONS:
         raise DatasetValidationError(
-            "Unsupported file format. Only .csv and .xlsx files are accepted."
+            "Unsupported file format. Only .csv, .xlsx, and .xls files are accepted."
         )
     return ext
 
@@ -71,12 +71,13 @@ def validate_magic_bytes_and_content(content: bytes, file_type: str) -> None:
     """Validate actual binary/text content matches the declared dataset type."""
     if file_type == "xlsx":
         if not (content.startswith(b"PK\x03\x04") or content.startswith(b"PK\x05\x06")):
-            if content.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
-                raise DatasetValidationError(
-                    "Legacy .xls binary spreadsheets are not supported. Please upload a .xlsx file."
-                )
             raise DatasetValidationError(
                 "Invalid .xlsx file content. The file does not have a valid Excel archive structure."
+            )
+    elif file_type == "xls":
+        if not content.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+            raise DatasetValidationError(
+                "Invalid .xls file content. The file does not have a valid legacy Excel header."
             )
     elif file_type == "csv":
         for sig in BINARY_SIGNATURES:
@@ -234,3 +235,35 @@ def validate_xlsx_structure(content: bytes) -> None:
             )
     finally:
         workbook.close()
+
+
+def validate_xls_structure(content: bytes) -> None:
+    """Validate legacy XLS workbook structure, non-empty worksheet, headers, and data rows."""
+    import xlrd
+
+    try:
+        workbook = xlrd.open_workbook(file_contents=content)
+    except Exception as exc:
+        raise DatasetValidationError(
+            "Invalid or corrupted Excel (.xls) file. Unable to read workbook structure."
+        ) from exc
+
+    if workbook.nsheets == 0:
+        raise DatasetValidationError("Excel (.xls) workbook contains no worksheets.")
+
+    sheet = workbook.sheet_by_index(0)
+    if sheet.nrows == 0 or sheet.ncols == 0:
+        raise DatasetValidationError("The Excel (.xls) worksheet is empty.")
+
+    raw_rows = [sheet.row_values(r) for r in range(min(sheet.nrows, 100))]
+    header_row = ["" if c is None else str(c) for c in raw_rows[0]]
+    if all(not h.strip() for h in header_row):
+        raise DatasetValidationError("Missing column headers in the first row of Excel (.xls) sheet.")
+
+    validate_headers(header_row)
+    has_data_row = any(
+        any(val is not None and str(val).strip() != "" for val in row)
+        for row in raw_rows[1:]
+    )
+    if not has_data_row:
+        raise DatasetValidationError("Excel (.xls) dataset contains column headers but no data rows.")

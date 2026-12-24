@@ -90,3 +90,62 @@ export async function checkApiHealth() {
   const response = await api.get('/health');
   return response.data;
 }
+
+export async function uploadUnifiedDataset(file, { datasetName = '', onUploadProgress } = {}) {
+  const formData = new FormData();
+  formData.append('file', file);
+  if (datasetName && datasetName.trim()) {
+    formData.append('dataset_name', datasetName.trim());
+  }
+
+  const response = await api.post('/datasets/unified/upload', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    onUploadProgress: (progressEvent) => {
+      if (onUploadProgress && progressEvent.total) {
+        const percent = Math.round((progressEvent.loaded * 100) / progressEvent.total);
+        onUploadProgress(percent);
+      }
+    },
+  });
+  return response.data;
+}
+
+export async function getStagedClassification(pendingId) {
+  const response = await api.get(`/datasets/unified/${pendingId}`);
+  return response.data;
+}
+
+export async function getClassificationStatus(pendingId) {
+  const response = await api.get(`/datasets/unified/${pendingId}/status`);
+  return response.data;
+}
+
+export async function retryDatasetClassification(pendingId) {
+  const response = await api.post(`/datasets/unified/${pendingId}/retry`);
+  return response.data;
+}
+
+export async function confirmDatasetClassification(pendingId, payload) {
+  const response = await api.post(`/datasets/unified/${pendingId}/confirm`, payload);
+  return response.data;
+}
+
+export async function listUnifiedDatasets({
+  type_filter = 'all',
+  search = '',
+  date_filter = 'all',
+  sort_by = 'created_at',
+  sort_order = 'desc',
+} = {}) {
+  const params = { type_filter, date_filter, sort_by, sort_order };
+  if (search?.trim()) {
+    params.search = search.trim();
+  }
+  const response = await api.get('/datasets/unified', { params });
+  return response.data;
+}
+
+export async function listUnifiedAnalyses({ type_filter = 'all' } = {}) {
+  const response = await api.get('/analysis/unified', { params: { type_filter } });
+  return response.data;
+}

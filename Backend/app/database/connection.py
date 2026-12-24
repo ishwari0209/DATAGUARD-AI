@@ -43,7 +43,7 @@ def get_db() -> Generator[Session, None, None]:
 
 def init_db() -> None:
     """Create database tables if they do not exist and apply safe additive migrations."""
-    from app.models import analysis, dataset, evaluation, user  # noqa: F401
+    from app.models import analysis, dataset, evaluation, text_dataset, user  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
 

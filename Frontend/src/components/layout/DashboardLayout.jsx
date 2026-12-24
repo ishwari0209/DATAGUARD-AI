@@ -54,11 +54,14 @@ export default function DashboardLayout({ children }) {
     if (path === '/dashboard') return ['Workspace', 'Overview'];
     if (path === '/datasets') return ['Workspace', 'Datasets'];
     if (path === '/datasets/upload') return ['Workspace', 'Datasets', 'Upload'];
+    if (path.startsWith('/datasets/classify/')) return ['Workspace', 'Datasets', 'Type Detection'];
     if (path.startsWith('/datasets/')) return ['Workspace', 'Datasets', 'Preview'];
     if (path === '/analysis') return ['Workspace', 'Data Analysis'];
     if (path === '/agents') return ['Workspace', 'AI Agents'];
     if (path === '/corrections') return ['Workspace', 'Corrections'];
     if (path === '/reports') return ['Workspace', 'Reports'];
+    if (path.startsWith('/text-datasets/')) return ['Workspace', 'Datasets', 'Text Preview'];
+    if (path.startsWith('/text-analysis/')) return ['Workspace', 'Data Analysis', 'Text Results'];
     if (path === '/evaluation') return ['Workspace', 'Evaluation Engine'];
     if (path === '/settings') return ['Workspace', 'Settings'];
     return ['Workspace'];

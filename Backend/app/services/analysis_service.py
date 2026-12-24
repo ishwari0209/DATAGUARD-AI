@@ -184,8 +184,9 @@ def read_full_dataset_from_disk(file_path: Path, file_type: str) -> pd.DataFrame
             raw_sample = f.read(65536)
         _, encoding = decode_csv_text(raw_sample)
         df = pd.read_csv(file_path, encoding=encoding, on_bad_lines="error")
-    elif file_type == "xlsx":
-        df = pd.read_excel(file_path, engine="openpyxl")
+    elif file_type in {"xlsx", "xls"}:
+        engine = "xlrd" if file_type == "xls" else "openpyxl"
+        df = pd.read_excel(file_path, engine=engine)
         trailing_unnamed = []
         for col in reversed(list(df.columns)):
             if str(col).startswith("Unnamed:") and df[col].isna().all():
@@ -811,13 +812,15 @@ def _apply_suggestions_core(
         buf = io.StringIO()
         df_clean.to_csv(buf, index=False)
         cleaned_bytes = buf.getvalue().encode("utf-8")
+        cleaned_ext = "csv"
     else:
         buf = io.BytesIO()
         with pd.ExcelWriter(buf, engine="openpyxl") as writer:
             df_clean.to_excel(writer, index=False)
         cleaned_bytes = buf.getvalue()
+        cleaned_ext = "xlsx"
 
-    stored_filename, _ = save_cleaned_file(cleaned_bytes, dataset_file_type)
+    stored_filename, _ = save_cleaned_file(cleaned_bytes, cleaned_ext)
     clean_display_name = f"cleaned_v{version_num}_{dataset_filename}"
 
     # --- Phase 3: Reopen a short-lived session for transactional DB persistence ---

@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = str(BASE_DIR / "storage" / "uploads")
     CLEANED_DIR: str = str(BASE_DIR / "storage" / "cleaned")
     EVALUATION_DIR: str = str(BASE_DIR / "storage" / "evaluation")
+    TEXT_UPLOAD_DIR: str = str(BASE_DIR / "storage" / "text_datasets")
+    PENDING_UPLOAD_DIR: str = str(BASE_DIR / "storage" / "pending_uploads")
     PREVIEW_MAX_ROWS: int = 20
 
     # Isolation Forest consistent preprocessing & contamination settings
@@ -71,6 +73,20 @@ class Settings(BaseSettings):
     @property
     def evaluation_path(self) -> Path:
         path = Path(self.EVALUATION_DIR)
+        if not path.is_absolute():
+            path = (BASE_DIR / path).resolve()
+        return path
+
+    @property
+    def text_upload_path(self) -> Path:
+        path = Path(self.TEXT_UPLOAD_DIR)
+        if not path.is_absolute():
+            path = (BASE_DIR / path).resolve()
+        return path
+
+    @property
+    def pending_upload_path(self) -> Path:
+        path = Path(self.PENDING_UPLOAD_DIR)
         if not path.is_absolute():
             path = (BASE_DIR / path).resolve()
         return path

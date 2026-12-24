@@ -5,50 +5,101 @@ import {
   ArrowRight,
   Bot,
   CheckCheck,
+  Copy,
   CopyCheck,
   FileBarChart2,
   FileSpreadsheet,
+  FileText,
+  Layers,
   Play,
   SearchCheck,
   ShieldAlert,
   ShieldCheck,
+  SpellCheck,
+  Sparkles,
   Wand2,
 } from 'lucide-react';
 import DashboardLayout from '../components/layout/DashboardLayout';
 import { PageTransition, TableSkeleton } from '../components/common/MotionPrimitives';
-import { listAllAnalyses } from '../services/analysisService';
-import { listDatasets } from '../services/datasetService';
+import { listUnifiedAnalyses, listUnifiedDatasets } from '../services/datasetService';
 import { extractApiError } from '../services/api';
 import { formatDateTime } from '../utils/formatters';
 
 const AGENT_DIRECTORY = [
   {
     name: 'Missing Value Detection Agent',
+    pipeline: 'Tabular',
     role: 'Scans null, NaN, and empty string rates per column with severity & imputation advice.',
     icon: SearchCheck,
     tech: 'Pandas Vectorized Inspection',
   },
   {
     name: 'Duplicate Detection Agent',
+    pipeline: 'Tabular',
     role: 'Identifies full-row duplicates and potential key-column collisions with row numbers.',
     icon: CopyCheck,
     tech: 'Subset & Full-Row Deduplication',
   },
   {
     name: 'Anomaly Detection Agent',
+    pipeline: 'Tabular',
     role: 'Detects suspicious numerical outliers with median imputation & scaling preprocessing.',
     icon: ShieldAlert,
     tech: 'Scikit-learn Isolation Forest',
   },
   {
     name: 'Data Correction Agent',
+    pipeline: 'Tabular',
     role: 'Generates explainable imputation, text standardization & ISO date normalization fixes.',
     icon: Wand2,
     tech: 'Rule Engine + Gemini API',
   },
   {
     name: 'Supervisor Verification Agent',
+    pipeline: 'Tabular',
     role: 'Orchestrates all specialized agents, computes 0–100 Quality Score & unifies reporting.',
+    icon: ShieldCheck,
+    tech: 'LangGraph StateGraph',
+  },
+  {
+    name: 'Missing Text Detection Agent',
+    pipeline: 'Text',
+    role: 'Detects null fields, empty documents, whitespace-only rows, and null placeholders.',
+    icon: SearchCheck,
+    tech: 'Schema & Text Inspection',
+  },
+  {
+    name: 'Duplicate Text Detection Agent',
+    pipeline: 'Text',
+    role: 'Separately detects exact duplicates, normalized duplicates, and semantic matches.',
+    icon: Copy,
+    tech: 'MiniLM / TF-IDF NearestNeighbors',
+  },
+  {
+    name: 'Text Noise Detection Agent',
+    pipeline: 'Text',
+    role: 'Detects mojibake corruption, HTML tags, OCR artifacts, repetition, and excess symbols.',
+    icon: Sparkles,
+    tech: 'Python + Regex + ftfy',
+  },
+  {
+    name: 'Spelling & Grammar Detection Agent',
+    pipeline: 'Text',
+    role: 'Flags spelling mistakes, repeated consecutive words, spacing & grammar defects safely.',
+    icon: SpellCheck,
+    tech: 'PySpellChecker + Rule Engine',
+  },
+  {
+    name: 'Text Structure & Label Validation Agent',
+    pipeline: 'Text',
+    role: 'Validates encoding consistency, malformed records, text lengths, and category labels.',
+    icon: Layers,
+    tech: 'Encoding & Label Validator',
+  },
+  {
+    name: 'Text Supervisor Agent',
+    pipeline: 'Text',
+    role: 'Coordinates all 5 Text detection agents concurrently and deduplicates cross-agent issues.',
     icon: ShieldCheck,
     tech: 'LangGraph StateGraph',
   },
@@ -67,8 +118,8 @@ export default function AnalysisHubPage({ mode = 'analysis' }) {
       setError('');
       try {
         const [runsData, dsData] = await Promise.all([
-          listAllAnalyses(),
-          listDatasets({ sort_by: 'created_at', sort_order: 'desc' }),
+          listUnifiedAnalyses(),
+          listUnifiedDatasets({ sort_by: 'created_at', sort_order: 'desc' }),
         ]);
         if (!active) return;
         setRuns(runsData || []);
@@ -151,9 +202,20 @@ export default function AnalysisHubPage({ mode = 'analysis' }) {
                     <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#EAF6FF] text-sky-600">
                       <Icon className="h-5 w-5" />
                     </div>
-                    <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
-                      Active
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                          agent.pipeline === 'Text'
+                            ? 'bg-indigo-50 text-indigo-700'
+                            : 'bg-[#EAF6FF] text-sky-700'
+                        }`}
+                      >
+                        {agent.pipeline}
+                      </span>
+                      <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+                        Active
+                      </span>
+                    </div>
                   </div>
                   <h2 className="mt-4 text-sm font-bold text-[#101828]">{agent.name}</h2>
                   <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">{agent.role}</p>
@@ -175,19 +237,36 @@ export default function AnalysisHubPage({ mode = 'analysis' }) {
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
               {datasets.slice(0, 6).map((ds) => (
                 <div
-                  key={ds.id}
+                  key={ds.uid}
                   className="flex items-center justify-between rounded-xl border border-sky-200/80 bg-[#F7FBFF] p-3.5"
                 >
                   <div className="min-w-0 pr-3">
-                    <p className="truncate text-xs font-semibold text-[#101828]">
-                      {ds.filename}
-                    </p>
-                    <p className="text-[11px] text-ink-subtle">
-                      {ds.total_rows} rows &times; {ds.total_columns} cols
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                          ds.dataset_type === 'text'
+                            ? 'bg-indigo-50 text-indigo-700'
+                            : 'bg-sky-100 text-sky-700'
+                        }`}
+                      >
+                        {ds.dataset_type}
+                      </span>
+                      <p className="truncate text-xs font-semibold text-[#101828]">
+                        {ds.filename}
+                      </p>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-ink-subtle">
+                      {ds.dataset_type === 'text'
+                        ? `${ds.record_count} text records`
+                        : `${ds.record_count} rows × ${ds.column_count} cols`}
                     </p>
                   </div>
                   <Link
-                    to={`/datasets/${ds.id}/analysis?start=1`}
+                    to={
+                      ds.dataset_type === 'text'
+                        ? `/text-datasets/${ds.id}`
+                        : `/datasets/${ds.id}/analysis?start=1`
+                    }
                     className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#101828] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#1D2939]"
                   >
                     <Play className="h-3 w-3 text-brand-400" />
@@ -243,12 +322,21 @@ export default function AnalysisHubPage({ mode = 'analysis' }) {
                 </thead>
                 <tbody className="divide-y divide-slate-100 bg-white">
                   {runs.map((r) => (
-                    <tr key={r.run_id} className="hover:bg-[#F5FAFF]">
+                    <tr key={r.uid} className="hover:bg-[#F5FAFF]">
                       <td className="whitespace-nowrap px-6 py-3.5 font-semibold text-[#101828]">
-                        <div>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`rounded px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                              r.dataset_type === 'text'
+                                ? 'bg-indigo-50 text-indigo-700'
+                                : 'bg-[#EAF6FF] text-sky-700'
+                            }`}
+                          >
+                            {r.dataset_type}
+                          </span>
                           <span>{r.dataset_filename}</span>
                           {r.dataset_version && (
-                            <span className="ml-2 rounded bg-[#EAF6FF] px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-700">
+                            <span className="rounded bg-[#EAF6FF] px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-700">
                               {r.dataset_version}
                             </span>
                           )}
@@ -268,21 +356,26 @@ export default function AnalysisHubPage({ mode = 'analysis' }) {
                         </span>
                       </td>
                       <td className="whitespace-nowrap px-4 py-3.5 font-bold text-[#101828]">
-                        {r.overall_score !== null ? `${r.overall_score} / 100` : '—'}
+                        {r.overall_score !== null && r.overall_score !== undefined
+                          ? `${r.overall_score} / 100`
+                          : r.dataset_type === 'text'
+                          ? 'Text QA'
+                          : '—'}
                       </td>
                       <td className="whitespace-nowrap px-4 py-3.5 font-mono text-ink-muted">
-                        {r.total_issues} issues &bull; {r.affected_rows} rows
+                        {r.total_issues} issues &bull; {r.affected_rows} {r.dataset_type === 'text' ? 'records' : 'rows'}
                       </td>
                       <td className="whitespace-nowrap px-4 py-3.5 text-ink-muted">
-                        {r.pending_suggestions} pending / {r.approved_suggestions} approved
-                        {r.applied_suggestions > 0 ? ` / ${r.applied_suggestions} applied` : ''}
+                        {`${r.pending_suggestions} pending / ${r.approved_suggestions} approved${
+                          r.applied_suggestions > 0 ? ` / ${r.applied_suggestions} applied` : ''
+                        }`}
                       </td>
                       <td className="whitespace-nowrap px-4 py-3.5 text-ink-muted">
                         {formatDateTime(r.completed_at || r.created_at)}
                       </td>
                       <td className="whitespace-nowrap px-6 py-3.5 text-right">
                         <Link
-                          to={`/analysis/${r.run_id}`}
+                          to={r.results_path}
                           className="inline-flex items-center gap-1 font-semibold text-sky-700 hover:text-sky-800"
                         >
                           Open Report

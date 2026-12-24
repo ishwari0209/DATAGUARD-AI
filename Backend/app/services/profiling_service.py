@@ -18,6 +18,7 @@ from app.utils.validators import (
     validate_file_size,
     validate_headers,
     validate_magic_bytes_and_content,
+    validate_xls_structure,
     validate_xlsx_structure,
 )
 
@@ -112,8 +113,9 @@ def _read_dataframe_from_bytes(
                 encoding=enc,
                 on_bad_lines="error",
             )
-        elif file_type == "xlsx":
-            df = pd.read_excel(io.BytesIO(content), engine="openpyxl")
+        elif file_type in {"xlsx", "xls"}:
+            engine = "xlrd" if file_type == "xls" else "openpyxl"
+            df = pd.read_excel(io.BytesIO(content), engine=engine)
             # Remove purely empty trailing Excel formatting columns only if unnamed & 100% empty
             trailing_unnamed = []
             for col in reversed(list(df.columns)):
@@ -163,6 +165,8 @@ def validate_and_profile_bytes(
         encoding = validate_csv_structure(content)
     elif file_type == "xlsx":
         validate_xlsx_structure(content)
+    elif file_type == "xls":
+        validate_xls_structure(content)
 
     df = _read_dataframe_from_bytes(content, file_type=file_type, encoding=encoding)
     total_rows, total_columns = int(df.shape[0]), int(df.shape[1])
@@ -199,8 +203,9 @@ def get_dataset_preview_from_disk(
                 nrows=limit,
                 on_bad_lines="error",
             )
-        elif file_type == "xlsx":
-            df = pd.read_excel(file_path, engine="openpyxl", nrows=limit)
+        elif file_type in {"xlsx", "xls"}:
+            engine = "xlrd" if file_type == "xls" else "openpyxl"
+            df = pd.read_excel(file_path, engine=engine, nrows=limit)
             trailing_unnamed = []
             for col in reversed(list(df.columns)):
                 if str(col).startswith("Unnamed:") and df[col].isna().all():

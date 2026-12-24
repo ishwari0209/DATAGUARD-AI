@@ -15,3 +15,6 @@ firebase-service-account.json
 *.sqlite3
 storage/evaluation/*
 !storage/evaluation/.gitkeep
+# Text dataset uploads
+storage/text_datasets/*
+!storage/text_datasets/.gitkeep

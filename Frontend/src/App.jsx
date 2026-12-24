@@ -14,7 +14,10 @@ import DatasetUploadPage from './pages/DatasetUploadPage';
 import DatasetDetailPage from './pages/DatasetDetailPage';
 import AnalysisDashboardPage from './pages/AnalysisDashboardPage';
 import AnalysisHubPage from './pages/AnalysisHubPage';
+import DatasetClassifyPage from './pages/DatasetClassifyPage';
 import EvaluationDashboardPage from './pages/EvaluationDashboardPage';
+import TextDatasetPreviewPage from './pages/TextDatasetPreviewPage';
+import TextAnalysisDashboardPage from './pages/TextAnalysisDashboardPage';
 import ComingSoonPage from './pages/ComingSoonPage';
 
 export default function App() {
@@ -114,10 +117,42 @@ export default function App() {
                 }
               />
               <Route
+                path="/datasets/classify/:pendingId"
+                element={
+                  <ProtectedRoute>
+                    <DatasetClassifyPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
                 path="/evaluation"
                 element={
                   <ProtectedRoute>
                     <EvaluationDashboardPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/text-datasets"
+                element={<Navigate to="/datasets" replace />}
+              />
+              <Route
+                path="/text-datasets/upload"
+                element={<Navigate to="/datasets/upload" replace />}
+              />
+              <Route
+                path="/text-datasets/:id"
+                element={
+                  <ProtectedRoute>
+                    <TextDatasetPreviewPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/text-analysis/:runId"
+                element={
+                  <ProtectedRoute>
+                    <TextAnalysisDashboardPage />
                   </ProtectedRoute>
                 }
               />
