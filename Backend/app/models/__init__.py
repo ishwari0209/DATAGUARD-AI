@@ -7,6 +7,15 @@ from app.models.analysis import (
     DataQualityScore,
 )
 from app.models.dataset import Dataset
+from app.models.image_dataset import (
+    ImageAnalysisRun,
+    ImageCleanedExport,
+    ImageCorrectionDecision,
+    ImageCorrectionSuggestion,
+    ImageDataset,
+    ImageQualityIssue,
+    ImageRecord,
+)
 from app.models.user import User
 
 __all__ = [
@@ -18,4 +27,11 @@ __all__ = [
     "CorrectionSuggestion",
     "CorrectionDecision",
     "CleanedDatasetExport",
+    "ImageDataset",
+    "ImageRecord",
+    "ImageAnalysisRun",
+    "ImageQualityIssue",
+    "ImageCorrectionSuggestion",
+    "ImageCorrectionDecision",
+    "ImageCleanedExport",
 ]

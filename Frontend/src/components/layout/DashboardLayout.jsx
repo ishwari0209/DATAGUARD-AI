@@ -62,6 +62,8 @@ export default function DashboardLayout({ children }) {
     if (path === '/reports') return ['Workspace', 'Reports'];
     if (path.startsWith('/text-datasets/')) return ['Workspace', 'Datasets', 'Text Preview'];
     if (path.startsWith('/text-analysis/')) return ['Workspace', 'Data Analysis', 'Text Results'];
+    if (path.startsWith('/image-datasets/')) return ['Workspace', 'Datasets', 'Image & Multimodal Preview'];
+    if (path.startsWith('/image-analysis/')) return ['Workspace', 'Data Analysis', 'Image & Multimodal Results'];
     if (path === '/evaluation') return ['Workspace', 'Evaluation Engine'];
     if (path === '/settings') return ['Workspace', 'Settings'];
     return ['Workspace'];

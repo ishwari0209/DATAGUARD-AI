@@ -43,7 +43,15 @@ def get_db() -> Generator[Session, None, None]:
 
 def init_db() -> None:
     """Create database tables if they do not exist and apply safe additive migrations."""
-    from app.models import analysis, dataset, evaluation, text_dataset, user  # noqa: F401
+    from app.models import (  # noqa: F401
+        analysis,
+        audio_dataset,
+        dataset,
+        evaluation,
+        image_dataset,
+        text_dataset,
+        user,
+    )
 
     Base.metadata.create_all(bind=engine)
 
@@ -110,3 +118,27 @@ def init_db() -> None:
                         f"ADD COLUMN validation_report {json_type} NOT NULL DEFAULT {json_obj_default}"
                     )
                 )
+
+        if "dataset_classifications" in table_names:
+            cls_cols = {col["name"] for col in inspector.get_columns("dataset_classifications")}
+            if "recommended_image_column" not in cls_cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE dataset_classifications "
+                        "ADD COLUMN recommended_image_column VARCHAR(255)"
+                    )
+                )
+            if "recommended_audio_column" not in cls_cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE dataset_classifications "
+                        "ADD COLUMN recommended_audio_column VARCHAR(255)"
+                    )
+                )
+
+        if "image_records" in table_names:
+            img_rec_cols = {col["name"] for col in inspector.get_columns("image_records")}
+            if "source_url" not in img_rec_cols:
+                conn.execute(text("ALTER TABLE image_records ADD COLUMN source_url TEXT"))
+            if "fetch_status" not in img_rec_cols:
+                conn.execute(text("ALTER TABLE image_records ADD COLUMN fetch_status VARCHAR(48)"))

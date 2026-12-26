@@ -18,6 +18,10 @@ import DatasetClassifyPage from './pages/DatasetClassifyPage';
 import EvaluationDashboardPage from './pages/EvaluationDashboardPage';
 import TextDatasetPreviewPage from './pages/TextDatasetPreviewPage';
 import TextAnalysisDashboardPage from './pages/TextAnalysisDashboardPage';
+import ImageDatasetPreviewPage from './pages/ImageDatasetPreviewPage';
+import ImageAnalysisDashboardPage from './pages/ImageAnalysisDashboardPage';
+import AudioDatasetPreviewPage from './pages/AudioDatasetPreviewPage';
+import AudioAnalysisDashboardPage from './pages/AudioAnalysisDashboardPage';
 import ComingSoonPage from './pages/ComingSoonPage';
 
 export default function App() {
@@ -153,6 +157,38 @@ export default function App() {
                 element={
                   <ProtectedRoute>
                     <TextAnalysisDashboardPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/image-datasets/:id"
+                element={
+                  <ProtectedRoute>
+                    <ImageDatasetPreviewPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/image-analysis/:runId"
+                element={
+                  <ProtectedRoute>
+                    <ImageAnalysisDashboardPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/audio-datasets/:id"
+                element={
+                  <ProtectedRoute>
+                    <AudioDatasetPreviewPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/audio-analysis/:runId"
+                element={
+                  <ProtectedRoute>
+                    <AudioAnalysisDashboardPage />
                   </ProtectedRoute>
                 }
               />

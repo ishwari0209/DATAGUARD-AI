@@ -406,7 +406,13 @@ export default function DashboardPage() {
                           {ds.dataset_type && (
                             <span
                               className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
-                                ds.dataset_type === 'text'
+                                ds.dataset_type === 'audio'
+                                  ? 'bg-amber-50 text-amber-800'
+                                  : ds.dataset_type === 'image'
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : ds.dataset_type === 'multimodal'
+                                  ? 'bg-violet-50 text-violet-700'
+                                  : ds.dataset_type === 'text'
                                   ? 'bg-indigo-50 text-indigo-700'
                                   : 'bg-[#EAF6FF] text-sky-700'
                               }`}

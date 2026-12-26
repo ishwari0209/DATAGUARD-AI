@@ -1,4 +1,5 @@
 import json
+import shutil
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Tuple
@@ -43,6 +44,27 @@ def ensure_pending_directory() -> Path:
     return pending_dir
 
 
+def ensure_image_upload_directory() -> Path:
+    """Ensure the image dataset storage directory exists and return its resolved path."""
+    image_dir = get_settings().image_upload_path.resolve()
+    image_dir.mkdir(parents=True, exist_ok=True)
+    return image_dir
+
+
+def ensure_image_thumbnail_directory() -> Path:
+    """Ensure the image thumbnail cache directory exists and return its resolved path."""
+    thumb_dir = get_settings().image_thumbnail_path.resolve()
+    thumb_dir.mkdir(parents=True, exist_ok=True)
+    return thumb_dir
+
+
+def ensure_audio_upload_directory() -> Path:
+    """Ensure the audio dataset storage directory exists and return its resolved path."""
+    audio_dir = get_settings().audio_upload_path.resolve()
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    return audio_dir
+
+
 def _resolve_in_dir(base_dir: Path, stored_filename: str) -> Path:
     if (
         not stored_filename
@@ -82,6 +104,199 @@ def resolve_safe_evaluation_path(stored_filename: str) -> Path:
 def resolve_safe_text_path(stored_filename: str) -> Path:
     """Resolve a text dataset filename strictly inside the text upload directory."""
     return _resolve_in_dir(ensure_text_upload_directory(), stored_filename)
+
+
+def resolve_safe_image_bundle_dir(bundle_id: str) -> Path:
+    """Resolve an image dataset bundle directory strictly inside image_datasets."""
+    if not bundle_id or not bundle_id.replace("_", "").replace("-", "").isalnum():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid image dataset storage reference.",
+        )
+    base_dir = ensure_image_upload_directory()
+    candidate = (base_dir / bundle_id).resolve()
+    if candidate.parent != base_dir:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access outside image storage directory is prohibited.",
+        )
+    return candidate
+
+
+def resolve_safe_image_member_path(bundle_dir: Path, relative_path: str) -> Path:
+    """Resolve a relative member path strictly inside a bundle directory (prevents traversal)."""
+    if not relative_path or relative_path.startswith(("/", "\\")) or ":" in relative_path:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid relative image path.",
+        )
+    base = bundle_dir.resolve()
+    candidate = (base / relative_path).resolve()
+    if candidate != base and base not in candidate.parents:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Path traversal outside dataset bundle is prohibited.",
+        )
+    return candidate
+
+
+def resolve_safe_thumbnail_path(bundle_id: str, thumbnail_filename: str) -> Path:
+    """Resolve a thumbnail image strictly inside the bundle thumbnail directory."""
+    if not bundle_id or not bundle_id.replace("_", "").replace("-", "").isalnum():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid thumbnail bundle reference.",
+        )
+    base_dir = ensure_image_thumbnail_directory()
+    bundle_thumb_dir = (base_dir / bundle_id).resolve()
+    if bundle_thumb_dir.parent != base_dir:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access outside thumbnail directory is prohibited.",
+        )
+    bundle_thumb_dir.mkdir(parents=True, exist_ok=True)
+    return _resolve_in_dir(bundle_thumb_dir, thumbnail_filename)
+
+
+def resolve_record_image_disk_path(bundle_dir: Path, relative_path: str) -> Path:
+    """Resolve an image record's disk path safely inside url_cache/ or extracted/ (never raw/)."""
+    norm = (relative_path or "").replace("\\", "/")
+    if norm.startswith("url_cache/"):
+        sub = norm[len("url_cache/") :]
+        return resolve_safe_image_member_path(bundle_dir / "url_cache", sub)
+    return resolve_safe_image_member_path(bundle_dir / "extracted", norm)
+
+
+def create_image_bundle_dirs() -> Tuple[str, Path, Path]:
+    """Allocate a new immutable image dataset bundle workspace (raw/ + extracted/ + replacements/ + url_cache/)."""
+    bundle_id = f"img_{uuid.uuid4().hex}"
+    bundle_dir = resolve_safe_image_bundle_dir(bundle_id)
+    raw_dir = bundle_dir / "raw"
+    extracted_dir = bundle_dir / "extracted"
+    replacements_dir = bundle_dir / "replacements"
+    url_cache_dir = bundle_dir / "url_cache"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    extracted_dir.mkdir(parents=True, exist_ok=True)
+    replacements_dir.mkdir(parents=True, exist_ok=True)
+    url_cache_dir.mkdir(parents=True, exist_ok=True)
+    return bundle_id, bundle_dir, extracted_dir
+
+
+def delete_image_bundle(bundle_id: str) -> None:
+    """Delete an image dataset bundle and its thumbnails safely."""
+    try:
+        bundle_dir = resolve_safe_image_bundle_dir(bundle_id)
+        if bundle_dir.exists():
+            shutil.rmtree(bundle_dir, ignore_errors=True)
+    except HTTPException:
+        pass
+
+
+def resolve_safe_audio_bundle_dir(bundle_id: str) -> Path:
+    """Resolve an audio dataset bundle directory strictly inside audio_datasets."""
+    if not bundle_id or not bundle_id.replace("_", "").replace("-", "").isalnum():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid audio dataset storage reference.",
+        )
+    base_dir = ensure_audio_upload_directory()
+    candidate = (base_dir / bundle_id).resolve()
+    if candidate.parent != base_dir:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access outside audio storage directory is prohibited.",
+        )
+    return candidate
+
+
+def resolve_safe_audio_member_path(bundle_dir: Path, relative_path: str) -> Path:
+    """Resolve a relative audio member path strictly inside a bundle subdirectory."""
+    return resolve_safe_image_member_path(bundle_dir, relative_path)
+
+
+def resolve_record_audio_disk_path(bundle_dir: Path, relative_path: str) -> Path:
+    """Resolve an audio record's disk path safely inside url_cache/ or extracted/ (never raw/)."""
+    norm = (relative_path or "").replace("\\", "/")
+    if norm.startswith("url_cache/"):
+        sub = norm[len("url_cache/") :]
+        return resolve_safe_audio_member_path(bundle_dir / "url_cache", sub)
+    return resolve_safe_audio_member_path(bundle_dir / "extracted", norm)
+
+
+def create_audio_bundle_dirs() -> Tuple[str, Path, Path]:
+    """Allocate a new immutable audio dataset bundle workspace (raw/ + extracted/ + replacements/ + url_cache/ + waveforms/)."""
+    bundle_id = f"aud_{uuid.uuid4().hex}"
+    bundle_dir = resolve_safe_audio_bundle_dir(bundle_id)
+    for sub in ("raw", "extracted", "replacements", "url_cache", "waveforms"):
+        (bundle_dir / sub).mkdir(parents=True, exist_ok=True)
+    return bundle_id, bundle_dir, bundle_dir / "extracted"
+
+
+def delete_audio_bundle(bundle_id: str) -> None:
+    """Delete an audio dataset bundle safely if present."""
+    try:
+        bundle_dir = resolve_safe_audio_bundle_dir(bundle_id)
+        if bundle_dir.exists():
+            shutil.rmtree(bundle_dir, ignore_errors=True)
+    except HTTPException:
+        pass
+    try:
+        thumb_base = ensure_image_thumbnail_directory()
+        thumb_dir = (thumb_base / bundle_id).resolve()
+        if thumb_dir.parent == thumb_base and thumb_dir.exists():
+            shutil.rmtree(thumb_dir, ignore_errors=True)
+    except HTTPException:
+        pass
+
+
+def resolve_safe_audio_bundle_dir(bundle_id: str) -> Path:
+    """Resolve an audio dataset bundle directory strictly inside audio_datasets."""
+    if not bundle_id or not bundle_id.replace("_", "").replace("-", "").isalnum():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid audio dataset storage reference.",
+        )
+    base_dir = ensure_audio_upload_directory()
+    candidate = (base_dir / bundle_id).resolve()
+    if candidate.parent != base_dir:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access outside audio storage directory is prohibited.",
+        )
+    return candidate
+
+
+def resolve_safe_audio_member_path(bundle_dir: Path, relative_path: str) -> Path:
+    """Resolve a relative audio member path strictly inside a bundle subdirectory."""
+    return resolve_safe_image_member_path(bundle_dir, relative_path)
+
+
+def resolve_record_audio_disk_path(bundle_dir: Path, relative_path: str) -> Path:
+    """Resolve an audio record's disk path safely inside url_cache/ or extracted/ (never raw/)."""
+    norm = (relative_path or "").replace("\\", "/")
+    if norm.startswith("url_cache/"):
+        sub = norm[len("url_cache/") :]
+        return resolve_safe_audio_member_path(bundle_dir / "url_cache", sub)
+    return resolve_safe_audio_member_path(bundle_dir / "extracted", norm)
+
+
+def create_audio_bundle_dirs() -> Tuple[str, Path, Path]:
+    """Allocate a new immutable audio dataset bundle workspace (raw/ + extracted/ + replacements/ + url_cache/ + waveforms/)."""
+    bundle_id = f"aud_{uuid.uuid4().hex}"
+    bundle_dir = resolve_safe_audio_bundle_dir(bundle_id)
+    for sub in ("raw", "extracted", "replacements", "url_cache", "waveforms"):
+        (bundle_dir / sub).mkdir(parents=True, exist_ok=True)
+    return bundle_id, bundle_dir, bundle_dir / "extracted"
+
+
+def delete_audio_bundle(bundle_id: str) -> None:
+    """Delete an audio dataset bundle safely if present."""
+    try:
+        bundle_dir = resolve_safe_audio_bundle_dir(bundle_id)
+        if bundle_dir.exists():
+            shutil.rmtree(bundle_dir, ignore_errors=True)
+    except HTTPException:
+        pass
 
 
 def save_validated_file(content: bytes, file_type: str) -> Tuple[str, str]:
@@ -212,6 +427,56 @@ def delete_pending_raw_bytes(stored_raw_filename: str) -> None:
         p = resolve_pending_raw_path(stored_raw_filename)
         if p.is_file():
             p.unlink()
+    except HTTPException:
+        pass
+
+
+def resolve_safe_audio_bundle_dir(bundle_id: str) -> Path:
+    """Resolve an audio dataset bundle directory strictly inside audio_datasets."""
+    if not bundle_id or not bundle_id.replace("_", "").replace("-", "").isalnum():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid audio dataset storage reference.",
+        )
+    base_dir = ensure_audio_upload_directory()
+    candidate = (base_dir / bundle_id).resolve()
+    if candidate.parent != base_dir:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access outside audio storage directory is prohibited.",
+        )
+    return candidate
+
+
+def resolve_safe_audio_member_path(bundle_dir: Path, relative_path: str) -> Path:
+    """Resolve a relative audio member path strictly inside a bundle subdirectory."""
+    return resolve_safe_image_member_path(bundle_dir, relative_path)
+
+
+def resolve_record_audio_disk_path(bundle_dir: Path, relative_path: str) -> Path:
+    """Resolve an audio record's disk path safely inside url_cache/ or extracted/ (never raw/)."""
+    norm = (relative_path or "").replace("\\", "/")
+    if norm.startswith("url_cache/"):
+        sub = norm[len("url_cache/") :]
+        return resolve_safe_audio_member_path(bundle_dir / "url_cache", sub)
+    return resolve_safe_audio_member_path(bundle_dir / "extracted", norm)
+
+
+def create_audio_bundle_dirs() -> Tuple[str, Path, Path]:
+    """Allocate a new immutable audio dataset bundle workspace (raw/ + extracted/ + replacements/ + url_cache/ + waveforms/)."""
+    bundle_id = f"aud_{uuid.uuid4().hex}"
+    bundle_dir = resolve_safe_audio_bundle_dir(bundle_id)
+    for sub in ("raw", "extracted", "replacements", "url_cache", "waveforms"):
+        (bundle_dir / sub).mkdir(parents=True, exist_ok=True)
+    return bundle_id, bundle_dir, bundle_dir / "extracted"
+
+
+def delete_audio_bundle(bundle_id: str) -> None:
+    """Delete an audio dataset bundle safely if present."""
+    try:
+        bundle_dir = resolve_safe_audio_bundle_dir(bundle_id)
+        if bundle_dir.exists():
+            shutil.rmtree(bundle_dir, ignore_errors=True)
     except HTTPException:
         pass
 

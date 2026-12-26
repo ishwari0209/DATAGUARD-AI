@@ -218,6 +218,8 @@ class DatasetClassification(Base):
     supported_types: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     recommended_text_column: Mapped[str | None] = mapped_column(String(255), nullable=True)
     recommended_label_column: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    recommended_image_column: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    recommended_audio_column: Mapped[str | None] = mapped_column(String(255), nullable=True)
     available_columns: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     signals: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     sample_preview: Mapped[list] = mapped_column(JSON, nullable=False, default=list)

@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     CLEANED_DIR: str = str(BASE_DIR / "storage" / "cleaned")
     EVALUATION_DIR: str = str(BASE_DIR / "storage" / "evaluation")
     TEXT_UPLOAD_DIR: str = str(BASE_DIR / "storage" / "text_datasets")
+    IMAGE_UPLOAD_DIR: str = str(BASE_DIR / "storage" / "image_datasets")
+    IMAGE_THUMBNAIL_DIR: str = str(BASE_DIR / "storage" / "image_thumbnails")
+    AUDIO_UPLOAD_DIR: str = str(BASE_DIR / "storage" / "audio_datasets")
     PENDING_UPLOAD_DIR: str = str(BASE_DIR / "storage" / "pending_uploads")
     PREVIEW_MAX_ROWS: int = 20
 
@@ -80,6 +83,27 @@ class Settings(BaseSettings):
     @property
     def text_upload_path(self) -> Path:
         path = Path(self.TEXT_UPLOAD_DIR)
+        if not path.is_absolute():
+            path = (BASE_DIR / path).resolve()
+        return path
+
+    @property
+    def image_upload_path(self) -> Path:
+        path = Path(self.IMAGE_UPLOAD_DIR)
+        if not path.is_absolute():
+            path = (BASE_DIR / path).resolve()
+        return path
+
+    @property
+    def image_thumbnail_path(self) -> Path:
+        path = Path(self.IMAGE_THUMBNAIL_DIR)
+        if not path.is_absolute():
+            path = (BASE_DIR / path).resolve()
+        return path
+
+    @property
+    def audio_upload_path(self) -> Path:
+        path = Path(self.AUDIO_UPLOAD_DIR)
         if not path.is_absolute():
             path = (BASE_DIR / path).resolve()
         return path

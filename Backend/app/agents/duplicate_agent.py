@@ -22,17 +22,213 @@ from rapidfuzz import fuzz
 from app.agents.column_classifier import classify_all_columns, is_missing_mask
 
 KEY_COLUMN_PATTERN = re.compile(
-    r"(^|_)(id|uuid|email|e_mail|mail|phone|mobile|tel|telephone|ssn|code|sku|account|username|user_id|customer_id|order_id|emp_id|employee_id)($|_)",
+    r"(^|_)(record_id|row_id|utterance_id|clip_id|audio_id|sample_id|doc_id|document_id|item_id|asset_id|file_id|uuid|guid|email|e_mail|mail|phone|mobile|tel|telephone|ssn|code|sku|account|username|user_id|customer_id|order_id|emp_id|employee_id|id)($|_)",
     re.IGNORECASE,
 )
+
+# Grouping / classification fields that legitimately repeat across many distinct records
+# and must NEVER be treated as unique primary keys by default.
+NON_UNIQUE_GROUPING_COLUMNS: Set[str] = {
+    "speaker",
+    "speaker_id",
+    "speaker_name",
+    "speaker_code",
+    "spk",
+    "spk_id",
+    "narrator",
+    "narrator_id",
+    "voice",
+    "voice_id",
+    "actor",
+    "actor_id",
+    "category",
+    "category_id",
+    "cat_id",
+    "subcategory",
+    "subcategory_id",
+    "group",
+    "group_id",
+    "cluster",
+    "cluster_id",
+    "cohort",
+    "cohort_id",
+    "class",
+    "class_id",
+    "label",
+    "label_id",
+    "tag",
+    "tag_id",
+    "department",
+    "dept",
+    "department_id",
+    "dept_id",
+    "division",
+    "division_id",
+    "team",
+    "team_id",
+    "session",
+    "session_id",
+    "batch",
+    "batch_id",
+    "split",
+    "split_id",
+    "folder",
+    "folder_id",
+    "album",
+    "album_id",
+    "artist",
+    "artist_id",
+    "author",
+    "author_id",
+    "channel",
+    "channel_id",
+    "topic",
+    "topic_id",
+    "subject",
+    "subject_id",
+    "type",
+    "type_id",
+    "status",
+    "status_id",
+    "region",
+    "region_id",
+    "country",
+    "country_id",
+    "language",
+    "language_id",
+    "locale",
+    "locale_id",
+    "domain",
+    "domain_id",
+    "project",
+    "project_id",
+    "org",
+    "org_id",
+    "organization",
+    "organization_id",
+    "tenant",
+    "tenant_id",
+    "campaign",
+    "campaign_id",
+}
+
+_NON_UNIQUE_GROUPING_BASE_TOKENS: Set[str] = {
+    "speaker",
+    "spk",
+    "narrator",
+    "voice",
+    "actor",
+    "category",
+    "subcategory",
+    "group",
+    "cluster",
+    "cohort",
+    "department",
+    "dept",
+    "division",
+    "team",
+    "session",
+    "batch",
+    "split",
+    "folder",
+    "album",
+    "artist",
+    "author",
+    "topic",
+    "subject",
+    "campaign",
+    "tenant",
+    "project",
+    "region",
+    "language",
+    "locale",
+    "tag",
+    "label",
+    "class",
+}
+
+_RELIABLE_RECORD_ID_COLUMNS: Set[str] = {
+    "id",
+    "record_id",
+    "row_id",
+    "utterance_id",
+    "clip_id",
+    "audio_id",
+    "sample_id",
+    "recording_id",
+    "track_id",
+    "doc_id",
+    "document_id",
+    "item_id",
+    "asset_id",
+    "file_id",
+    "uuid",
+    "guid",
+    "customer_id",
+    "order_id",
+    "emp_id",
+    "employee_id",
+    "user_id",
+    "account_id",
+    "sku",
+}
+
+_DISTINCT_ITEM_PATH_COLUMNS: Set[str] = {
+    "audio_path",
+    "audio_file",
+    "audio_url",
+    "file_path",
+    "filepath",
+    "relative_path",
+    "path",
+    "image_path",
+    "image_file",
+    "image_url",
+    "media_path",
+    "filename",
+    "file_name",
+}
 
 ACTION_LABELS: Dict[str, str] = {
     "keep_one_remove_duplicates": "Keep one record & remove redundant copies",
     "merge_records": "Merge complementary non-conflicting fields",
     "keep_all": "Keep all records",
     "mark_not_duplicate": "Mark as not duplicate",
+    "dismiss_issue": "Mark as False Positive / Dismiss Issue",
     "manual_review": "Review manually",
 }
+
+
+def _normalize_col_key(col_name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(col_name).strip().lower()).strip("_")
+
+
+def _is_non_unique_grouping_column(
+    col_name: str,
+    extra_grouping_cols: Optional[Set[str]] = None,
+) -> bool:
+    """Return True if column represents a many-to-one grouping/category key rather than a unique record ID."""
+    norm = _normalize_col_key(col_name)
+    if extra_grouping_cols and (str(col_name) in extra_grouping_cols or norm in {_normalize_col_key(c) for c in extra_grouping_cols}):
+        return True
+    if norm in _RELIABLE_RECORD_ID_COLUMNS:
+        return False
+    if norm in NON_UNIQUE_GROUPING_COLUMNS:
+        return True
+    tokens = set(_tokenize_col(col_name))
+    if tokens & _NON_UNIQUE_GROUPING_BASE_TOKENS and not (tokens & {"record", "row", "utterance", "clip", "audio", "sample", "file", "asset", "customer", "order", "employee", "emp", "user", "account"}):
+        return True
+    return False
+
+
+def _is_reliable_record_identifier(col_name: str) -> bool:
+    norm = _normalize_col_key(col_name)
+    return norm in _RELIABLE_RECORD_ID_COLUMNS or norm.endswith("_record_id")
+
+
+def _is_distinct_path_or_id_column(col_name: str) -> bool:
+    norm = _normalize_col_key(col_name)
+    return _is_reliable_record_identifier(col_name) or norm in _DISTINCT_ITEM_PATH_COLUMNS
 
 _NAME_COL_TOKENS = {
     "name",
@@ -180,17 +376,22 @@ def _select_candidate_key_columns(
     df: pd.DataFrame,
     col_classifications: Dict[str, Dict[str, Any]],
     explicit_columns: Optional[List[str]] = None,
+    grouping_columns: Optional[Set[str]] = None,
 ) -> List[str]:
-    """Identify potential key columns from user selection or semantic classification + name patterns."""
+    """Identify potential key columns from user selection or semantic classification + name patterns,
+    excluding non-unique grouping columns (e.g. speaker_id, category, group_id) by default."""
     if explicit_columns:
         valid = [str(c) for c in explicit_columns if c in df.columns]
         if valid:
             return valid
 
-    candidates: List[str] = []
+    reliable_candidates: List[str] = []
+    other_candidates: List[str] = []
     total = max(1, len(df))
     for col in df.columns:
         col_str = str(col)
+        if _is_non_unique_grouping_column(col_str, grouping_columns):
+            continue
         cls = col_classifications.get(col_str, {})
         sem = cls.get("semantic_type", "")
         is_key_sem = sem in ("Identifier (ID)", "Email / Phone")
@@ -198,14 +399,20 @@ def _select_candidate_key_columns(
         if is_key_sem or is_key_name:
             non_null = [v for v in df[col].tolist() if not _is_empty_val(v)]
             if len(non_null) >= 2:
-                candidates.append(col_str)
+                if _is_reliable_record_identifier(col_str):
+                    reliable_candidates.append(col_str)
+                else:
+                    other_candidates.append(col_str)
+    candidates = reliable_candidates + other_candidates
     if candidates:
         return candidates
 
-    # Fallback: high-uniqueness text columns with duplicates on larger datasets
+    # Fallback: high-uniqueness text columns with duplicates on larger datasets (never grouping/path fields)
     if total >= 5:
         for col in df.columns:
             col_str = str(col)
+            if _is_non_unique_grouping_column(col_str, grouping_columns):
+                continue
             series = df[col]
             if pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series):
                 vals = [_normalize_text(v) for v in series.tolist() if not _is_empty_val(v)]
@@ -294,17 +501,24 @@ def _inspect_group_conflicts_and_merge(
     }
 
 
-def _build_available_actions(can_safe_merge: bool, is_exact: bool) -> List[Dict[str, str]]:
-    actions = [{"key": "keep_one_remove_duplicates", "label": ACTION_LABELS["keep_one_remove_duplicates"]}]
+def _build_available_actions(
+    can_safe_merge: bool,
+    is_exact: bool,
+    allow_delete: bool = True,
+) -> List[Dict[str, str]]:
+    actions: List[Dict[str, str]] = []
+    if allow_delete:
+        actions.append({"key": "keep_one_remove_duplicates", "label": ACTION_LABELS["keep_one_remove_duplicates"]})
     if not is_exact and can_safe_merge:
         actions.append({"key": "merge_records", "label": ACTION_LABELS["merge_records"]})
-    elif not is_exact:
+    elif not is_exact and allow_delete:
         # Expose merge option label with explicit conflict notice for UI clarity (backend blocks unsafe auto-merge)
         actions.append({"key": "merge_records", "label": "Merge complementary fields (blocked if conflicts exist)"})
     actions.extend(
         [
             {"key": "keep_all", "label": ACTION_LABELS["keep_all"]},
             {"key": "mark_not_duplicate", "label": ACTION_LABELS["mark_not_duplicate"]},
+            {"key": "dismiss_issue", "label": ACTION_LABELS["dismiss_issue"]},
             {"key": "manual_review", "label": ACTION_LABELS["manual_review"]},
         ]
     )
@@ -363,19 +577,22 @@ def run_duplicate_agent(
     duplicate_columns: Optional[List[str]] = None,
     composite_columns: Optional[List[str]] = None,
     similarity_threshold: float = 0.85,
+    grouping_columns: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Intelligent 4-Layer Duplicate Detection Agent:
     1. Exact full-row duplicates
-    2. Key-based duplicates (with ID/email/phone normalization & conflict analysis)
-    3. Near-duplicates via RapidFuzz multi-field matching (configurable threshold)
-    4. Composite-key duplicates (multi-column combinations)
+    2. Key-based duplicates (with ID/email/phone normalization & conflict analysis;
+       non-unique grouping columns like speaker_id/category/group_id excluded by default)
+    3. Composite-key duplicates (multi-column combinations)
+    4. Near-duplicates via RapidFuzz multi-field matching (configurable threshold)
     """
     work_df = df.reset_index(drop=True)
     total_rows = max(1, int(len(work_df)))
     cols = [str(c) for c in work_df.columns]
     col_classifications = classify_all_columns(work_df)
     threshold = max(0.50, min(0.99, float(similarity_threshold)))
+    extra_grouping_set: Set[str] = {str(c) for c in (grouping_columns or []) if c}
 
     findings: List[Dict[str, Any]] = []
     duplicate_groups: List[Dict[str, Any]] = []
@@ -491,13 +708,20 @@ def run_duplicate_agent(
     # =========================================================================
     # LAYER 2: KEY-BASED DUPLICATE DETECTION (ID, Email, Phone, etc.)
     # =========================================================================
-    candidate_key_cols = _select_candidate_key_columns(work_df, col_classifications, duplicate_columns)
+    candidate_key_cols = _select_candidate_key_columns(
+        work_df,
+        col_classifications,
+        duplicate_columns,
+        grouping_columns=extra_grouping_set,
+    )
+    distinct_guard_cols = [c for c in cols if _is_distinct_path_or_id_column(c)]
     key_dup_extra_rows: List[int] = []
     partial_groups: List[Dict[str, Any]] = []
     key_group_count = 0
 
     for key_col in candidate_key_cols:
         cls = col_classifications.get(key_col, {})
+        is_grouping_key = _is_non_unique_grouping_column(key_col, extra_grouping_set)
         norm_to_rows: Dict[str, List[int]] = {}
         for idx in range(len(work_df)):
             raw_v = work_df.iloc[idx][key_col]
@@ -508,6 +732,7 @@ def run_duplicate_agent(
         col_extra_rows: List[int] = []
         col_all_involved: List[int] = []
         col_gids: List[str] = []
+        col_has_conflict_only = False
 
         for norm_key, r_nums in norm_to_rows.items():
             if len(r_nums) < 2:
@@ -535,6 +760,20 @@ def run_duplicate_agent(
                 work_df, r_nums, primary_row, col_classifications, skip_conflict_cols={key_col}
             )
             conflicting = analysis["conflicting_columns"]
+            # Check if rows carry differing reliable record identifiers / file paths
+            distinct_guard_hits: List[str] = []
+            for dcol in distinct_guard_cols:
+                if dcol == key_col:
+                    continue
+                dcls = col_classifications.get(dcol)
+                dvals = {
+                    _normalize_for_column(work_df.iloc[rn - 1][dcol], dcls)
+                    for rn in r_nums
+                }
+                dvals.discard("")
+                if len(dvals) >= 2:
+                    distinct_guard_hits.append(dcol)
+
             # Check if complementary non-conflicting info exists across rows
             has_complementary_fill = any(
                 any(rec["data"].get(c) is None for rec in analysis["records"])
@@ -542,8 +781,30 @@ def run_duplicate_agent(
                 for c in cols
             )
 
-            if conflicting:
+            is_potential_conflict = bool(
+                (is_grouping_key or distinct_guard_hits)
+                and (conflicting or distinct_guard_hits or has_complementary_fill)
+            )
+            if is_potential_conflict:
+                col_has_conflict_only = True
+                grp_dtype = "potential_key_conflict"
                 rec_action = "manual_review"
+                allow_delete = False
+                conflict_note = (
+                    f"conflicting non-empty values in column(s): {', '.join(conflicting)}"
+                    if conflicting
+                    else f"distinct record identifier(s)/path(s) in: {', '.join(distinct_guard_hits)}"
+                )
+                reason = (
+                    f"Rows {', '.join(str(r) for r in r_nums)} share repeated {'grouping ' if is_grouping_key else ''}key "
+                    f"'{key_col}' = '{_clean_display_val(work_df.iloc[primary_row - 1][key_col])}', "
+                    f"but have {conflict_note}. Classified as a potential key conflict requiring manual review, "
+                    f"not an automatic duplicate."
+                )
+            elif conflicting:
+                grp_dtype = "key_based_duplicate"
+                rec_action = "manual_review"
+                allow_delete = False if is_grouping_key else True
                 reason = (
                     f"Rows {', '.join(str(r) for r in r_nums)} share repeated key '{key_col}' = "
                     f"'{_clean_display_val(work_df.iloc[primary_row - 1][key_col])}', "
@@ -551,23 +812,38 @@ def run_duplicate_agent(
                     f"Manual review is required before deleting or merging conflicting records."
                 )
             elif has_complementary_fill:
-                rec_action = "merge_records"
+                grp_dtype = "potential_key_conflict" if is_grouping_key else "key_based_duplicate"
+                rec_action = "manual_review" if is_grouping_key else "merge_records"
+                allow_delete = not is_grouping_key
                 reason = (
                     f"Rows {', '.join(str(r) for r in r_nums)} share normalized key '{key_col}' = "
                     f"'{_clean_display_val(work_df.iloc[primary_row - 1][key_col])}' with zero conflicting fields "
-                    f"and complementary non-empty attributes that can be safely merged into Row {primary_row}."
+                    + (
+                        "and non-unique grouping key status (manual review recommended)."
+                        if is_grouping_key
+                        else f"and complementary non-empty attributes that can be safely merged into Row {primary_row}."
+                    )
                 )
             else:
-                rec_action = "keep_one_remove_duplicates"
+                grp_dtype = "potential_key_conflict" if is_grouping_key else "key_based_duplicate"
+                rec_action = "manual_review" if is_grouping_key else "keep_one_remove_duplicates"
+                allow_delete = not is_grouping_key
                 reason = (
                     f"Rows {', '.join(str(r) for r in r_nums)} match after normalizing key '{key_col}' "
-                    f"('{_clean_display_val(work_df.iloc[primary_row - 1][key_col])}') with no conflicting values."
+                    f"('{_clean_display_val(work_df.iloc[primary_row - 1][key_col])}')"
+                    + (
+                        ", which is a non-unique grouping field requiring verification before removal."
+                        if is_grouping_key
+                        else " with no conflicting values."
+                    )
                 )
 
             sem_label = cls.get("semantic_type", "Key")
             subtype = cls.get("contact_subtype")
             det_method = (
-                "Key-Based Phone Normalization Match"
+                "Potential Key Conflict Check (Grouping / Distinct Record Guard)"
+                if grp_dtype == "potential_key_conflict"
+                else "Key-Based Phone Normalization Match"
                 if subtype == "phone"
                 else "Key-Based Email Normalization Match"
                 if subtype == "email"
@@ -577,7 +853,7 @@ def run_duplicate_agent(
             duplicate_groups.append(
                 {
                     "group_id": gid,
-                    "duplicate_type": "key_based_duplicate",
+                    "duplicate_type": grp_dtype,
                     "row_numbers": sorted(r_nums),
                     "primary_row": primary_row,
                     "redundant_rows": redundant,
@@ -585,16 +861,21 @@ def run_duplicate_agent(
                     "matching_values": {key_col: _clean_display_val(work_df.iloc[primary_row - 1][key_col])},
                     "similarity_score": 1.0,
                     "conflicting_columns": conflicting,
+                    "distinct_identifier_columns": distinct_guard_hits,
                     "conflict_details": analysis["conflict_details"],
                     "detection_method": det_method,
                     "reason": reason,
                     "recommended_action": rec_action,
-                    "available_actions": _build_available_actions(analysis["can_safe_merge"], is_exact=False),
-                    "confidence": 0.88 if not conflicting else 0.72,
+                    "available_actions": _build_available_actions(
+                        analysis["can_safe_merge"] and not is_potential_conflict,
+                        is_exact=False,
+                        allow_delete=allow_delete,
+                    ),
+                    "confidence": 0.65 if is_potential_conflict else (0.88 if not conflicting else 0.72),
                     "requires_manual_review": True,
                     "records": analysis["records"],
                     "merged_preview": analysis["merged_preview"],
-                    "can_safe_merge": analysis["can_safe_merge"],
+                    "can_safe_merge": analysis["can_safe_merge"] and not is_potential_conflict,
                 }
             )
 
@@ -611,25 +892,33 @@ def run_duplicate_agent(
                     "all_involved_rows": sorted(set(col_all_involved))[:100],
                 }
             )
+            finding_issue_type = "potential_key_conflict" if col_has_conflict_only else "partial_duplicate"
             findings.append(
                 {
                     "agent_name": "duplicate",
-                    "issue_type": "partial_duplicate",
-                    "severity": "High" if pct >= 5.0 else "Medium",
+                    "issue_type": finding_issue_type,
+                    "severity": "Low" if col_has_conflict_only else ("High" if pct >= 5.0 else "Medium"),
                     "column_name": key_col,
                     "row_number": col_unique_extra[0] if len(col_unique_extra) == 1 else None,
                     "affected_count": max(1, len(col_unique_extra)),
                     "affected_percentage": pct,
                     "observed_value": f"Key '{key_col}' collisions across {len(col_gids)} group(s)",
                     "score_or_metric": pct,
-                    "title": f"Key duplicates in '{key_col}' ({len(col_gids)} group{'s' if len(col_gids) != 1 else ''})",
+                    "title": (
+                        f"Potential key conflict on '{key_col}' ({len(col_gids)} group{'s' if len(col_gids) != 1 else ''})"
+                        if col_has_conflict_only
+                        else f"Key duplicates in '{key_col}' ({len(col_gids)} group{'s' if len(col_gids) != 1 else ''})"
+                    ),
                     "description": (
-                        f"Detected {len(col_gids)} key-based duplicate group(s) sharing normalized '{key_col}' "
+                        f"Detected {len(col_gids)} key collision group(s) sharing '{key_col}' across distinct/conflicting records "
+                        f"at rows {sorted(set(col_all_involved))[:10]}. Manual review required."
+                        if col_has_conflict_only
+                        else f"Detected {len(col_gids)} key-based duplicate group(s) sharing normalized '{key_col}' "
                         f"across rows {sorted(set(col_all_involved))[:10]}."
                     ),
-                    "recommendation": "Inspect repeated key groups carefully; never delete records with conflicting attributes automatically.",
+                    "recommendation": "Inspect repeated key groups carefully; never delete records with distinct identifiers or conflicting attributes automatically.",
                     "details": {
-                        "duplicate_type": "key_based_duplicate",
+                        "duplicate_type": "potential_key_conflict" if col_has_conflict_only else "key_based_duplicate",
                         "columns": [key_col],
                         "group_ids": col_gids,
                         "row_numbers": col_unique_extra[:200],
@@ -788,6 +1077,7 @@ def run_duplicate_agent(
         other_text_cols = [
             c for c in cols
             if c not in id_cols + date_cols + email_cols + phone_cols + name_cols + loc_cols
+            and not _is_non_unique_grouping_column(c, extra_grouping_set)
             and col_classifications.get(c, {}).get("semantic_type") in ("Categorical", "Free-text")
         ]
 
@@ -802,6 +1092,7 @@ def run_duplicate_agent(
         compare_cols = entity_text_cols if has_entity_context else [
             c for c in entity_text_cols if len(work_df) <= 50 and not date_cols
         ]
+        distinct_path_cols = [c for c in cols if c not in id_cols and _is_distinct_path_or_id_column(c)]
 
         if compare_cols:
             adj: Dict[int, Set[int]] = {}
@@ -817,9 +1108,9 @@ def run_duplicate_agent(
                     row_a = work_df.iloc[i]
                     row_b = work_df.iloc[j]
 
-                    # Hard guard 1: differing non-empty IDs -> never merge/group as near-duplicate
+                    # Hard guard 1: differing non-empty IDs or distinct file paths -> never merge/group as near-duplicate
                     id_conflict = False
-                    for ic in id_cols:
+                    for ic in id_cols + distinct_path_cols:
                         na = _normalize_for_column(row_a[ic], col_classifications.get(ic))
                         nb = _normalize_for_column(row_b[ic], col_classifications.get(ic))
                         if na and nb and na != nb:

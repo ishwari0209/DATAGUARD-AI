@@ -200,6 +200,8 @@ def execute_dataset_classification(
             record.supported_types = result.supported_types
             record.recommended_text_column = result.recommended_text_column
             record.recommended_label_column = result.recommended_label_column
+            record.recommended_image_column = result.recommended_image_column
+            record.recommended_audio_column = result.recommended_audio_column
             record.available_columns = result.available_columns
             record.signals = result.signals
             record.sample_preview = result.sample_preview

@@ -17,6 +17,7 @@ import {
   ShieldCheck,
   SpellCheck,
   Sparkles,
+  Volume2,
   Wand2,
 } from 'lucide-react';
 import DashboardLayout from '../components/layout/DashboardLayout';
@@ -100,6 +101,62 @@ const AGENT_DIRECTORY = [
     name: 'Text Supervisor Agent',
     pipeline: 'Text',
     role: 'Coordinates all 5 Text detection agents concurrently and deduplicates cross-agent issues.',
+    icon: ShieldCheck,
+    tech: 'LangGraph StateGraph',
+  },
+  {
+    name: 'Missing Image Detection Agent',
+    pipeline: 'Image',
+    role: 'Detects missing image files, null/broken paths, corrupted headers, and missing multimodal assets.',
+    icon: SearchCheck,
+    tech: 'Pillow Integrity Verification',
+  },
+  {
+    name: 'Duplicate Image Detection Agent',
+    pipeline: 'Image',
+    role: 'Runs SHA-256 exact, configurable pHash near-duplicate, and image-label conflict checks.',
+    icon: Copy,
+    tech: 'SHA-256 + 2D DCT pHash',
+  },
+  {
+    name: 'Image Quality Detection Agent',
+    pipeline: 'Image',
+    role: 'Flags blurry (Laplacian variance), low-res, tiny, over/underexposed, extreme-aspect, and noisy images.',
+    icon: ShieldAlert,
+    tech: 'OpenCV / NumPy / SciPy',
+  },
+  {
+    name: 'Image Format & Label Agents',
+    pipeline: 'Image',
+    role: 'Validates formats, extension mismatches, color modes, dimensions, and optional annotation labels.',
+    icon: Layers,
+    tech: 'Pillow + Policy Validator',
+  },
+  {
+    name: 'Image & Multimodal Supervisors',
+    pipeline: 'Multimodal',
+    role: 'Coordinates Image Agents, DuplicateTextAgent, and Tabular Agents without double-analyzing any field.',
+    icon: ShieldCheck,
+    tech: 'LangGraph StateGraph',
+  },
+  {
+    name: 'Audio Integrity & Signal Agents',
+    pipeline: 'Audio',
+    role: 'Detects missing/corrupted audio, silence, clipping, distortion, volume anomalies, and background noise.',
+    icon: Volume2,
+    tech: 'SoundFile + PyAV Streaming DSP',
+  },
+  {
+    name: 'Audio Duplicate & Metadata Agents',
+    pipeline: 'Audio',
+    role: 'Runs SHA-256 exact checks, 64-bit DSP fingerprint near-duplicates, and sample-rate/channel/format validation.',
+    icon: Copy,
+    tech: 'SHA-256 + 64-bit Spectral Fingerprint',
+  },
+  {
+    name: 'Audio Correction & Supervisor Agents',
+    pipeline: 'Audio',
+    role: 'Coordinates Audio & Audio-Multimodal agents, deduplicates issues, and exports cleaned audio separately.',
     icon: ShieldCheck,
     tech: 'LangGraph StateGraph',
   },
@@ -205,7 +262,11 @@ export default function AnalysisHubPage({ mode = 'analysis' }) {
                     <div className="flex items-center gap-2">
                       <span
                         className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
-                          agent.pipeline === 'Text'
+                          agent.pipeline === 'Image'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : agent.pipeline === 'Multimodal'
+                            ? 'bg-violet-50 text-violet-700'
+                            : agent.pipeline === 'Text'
                             ? 'bg-indigo-50 text-indigo-700'
                             : 'bg-[#EAF6FF] text-sky-700'
                         }`}
@@ -244,7 +305,13 @@ export default function AnalysisHubPage({ mode = 'analysis' }) {
                     <div className="flex items-center gap-1.5">
                       <span
                         className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
-                          ds.dataset_type === 'text'
+                          ds.dataset_type === 'audio'
+                            ? 'bg-amber-50 text-amber-800'
+                            : ds.dataset_type === 'image'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : ds.dataset_type === 'multimodal'
+                            ? 'bg-violet-50 text-violet-700'
+                            : ds.dataset_type === 'text'
                             ? 'bg-indigo-50 text-indigo-700'
                             : 'bg-sky-100 text-sky-700'
                         }`}
@@ -256,16 +323,27 @@ export default function AnalysisHubPage({ mode = 'analysis' }) {
                       </p>
                     </div>
                     <p className="mt-0.5 text-[11px] text-ink-subtle">
-                      {ds.dataset_type === 'text'
+                      {ds.dataset_type === 'audio'
+                        ? `${ds.record_count} audio records`
+                        : ds.dataset_type === 'image'
+                        ? `${ds.record_count} images`
+                        : ds.dataset_type === 'multimodal'
+                        ? `${ds.record_count} multimodal records`
+                        : ds.dataset_type === 'text'
                         ? `${ds.record_count} text records`
                         : `${ds.record_count} rows × ${ds.column_count} cols`}
                     </p>
                   </div>
                   <Link
                     to={
-                      ds.dataset_type === 'text'
+                      ds.preview_path ||
+                      (ds.dataset_type === 'audio'
+                        ? `/audio-datasets/${ds.id}`
+                        : ds.dataset_type === 'image' || ds.dataset_type === 'multimodal'
+                        ? `/image-datasets/${ds.id}`
+                        : ds.dataset_type === 'text'
                         ? `/text-datasets/${ds.id}`
-                        : `/datasets/${ds.id}/analysis?start=1`
+                        : `/datasets/${ds.id}/analysis?start=1`)
                     }
                     className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#101828] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#1D2939]"
                   >
@@ -327,7 +405,13 @@ export default function AnalysisHubPage({ mode = 'analysis' }) {
                         <div className="flex items-center gap-2">
                           <span
                             className={`rounded px-2 py-0.5 text-[10px] font-semibold uppercase ${
-                              r.dataset_type === 'text'
+                              r.dataset_type === 'audio'
+                                ? 'bg-amber-50 text-amber-800'
+                                : r.dataset_type === 'image'
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : r.dataset_type === 'multimodal'
+                                ? 'bg-violet-50 text-violet-700'
+                                : r.dataset_type === 'text'
                                 ? 'bg-indigo-50 text-indigo-700'
                                 : 'bg-[#EAF6FF] text-sky-700'
                             }`}

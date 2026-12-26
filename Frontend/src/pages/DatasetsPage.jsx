@@ -8,15 +8,20 @@ import {
   Eye,
   FileSpreadsheet,
   FileText,
+  Image as ImageIcon,
+  Layers,
   Plus,
   Search,
   Trash2,
   UploadCloud,
+  Volume2,
 } from 'lucide-react';
 import DashboardLayout from '../components/layout/DashboardLayout';
 import ConfirmModal from '../components/common/ConfirmModal';
 import { PageTransition, TableSkeleton } from '../components/common/MotionPrimitives';
 import { deleteDataset, listUnifiedDatasets } from '../services/datasetService';
+import { deleteAudioDataset } from '../services/audioDatasetService';
+import { deleteImageDataset } from '../services/imageDatasetService';
 import { deleteTextDataset } from '../services/textDatasetService';
 import { extractApiError } from '../services/api';
 import { useToast } from '../context/ToastContext';
@@ -33,7 +38,14 @@ export default function DatasetsPage() {
   const [sortOrder, setSortOrder] = useState('desc');
 
   const [datasets, setDatasets] = useState([]);
-  const [stats, setStats] = useState({ total_datasets: 0, tabular_count: 0, text_count: 0 });
+  const [stats, setStats] = useState({
+    total_datasets: 0,
+    tabular_count: 0,
+    text_count: 0,
+    image_count: 0,
+    audio_count: 0,
+    multimodal_count: 0,
+  });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -96,6 +108,13 @@ export default function DatasetsPage() {
     try {
       if (deleteTarget.dataset_type === 'text') {
         await deleteTextDataset(deleteTarget.id);
+      } else if (
+        deleteTarget.dataset_type === 'audio' ||
+        deleteTarget.preview_path?.startsWith('/audio-datasets/')
+      ) {
+        await deleteAudioDataset(deleteTarget.id);
+      } else if (deleteTarget.dataset_type === 'image' || deleteTarget.dataset_type === 'multimodal') {
+        await deleteImageDataset(deleteTarget.id);
       } else {
         await deleteDataset(deleteTarget.id);
       }
@@ -138,6 +157,9 @@ export default function DatasetsPage() {
               { id: 'all', label: `All Datasets (${stats.total_datasets})` },
               { id: 'tabular', label: `Tabular (${stats.tabular_count})` },
               { id: 'text', label: `Text (${stats.text_count})` },
+              { id: 'image', label: `Image (${stats.image_count ?? 0})` },
+              { id: 'audio', label: `Audio (${stats.audio_count ?? 0})` },
+              { id: 'multimodal', label: `Multimodal (${stats.multimodal_count ?? 0})` },
             ].map((tab) => (
               <button
                 key={tab.id}
@@ -251,7 +273,36 @@ export default function DatasetsPage() {
                 <tbody className="divide-y divide-slate-100 bg-white">
                   {datasets.map((ds) => {
                     const isText = ds.dataset_type === 'text';
-                    const Icon = isText ? FileText : FileSpreadsheet;
+                    const isImage = ds.dataset_type === 'image';
+                    const isAudio = ds.dataset_type === 'audio';
+                    const isMultimodal = ds.dataset_type === 'multimodal';
+                    const Icon = isAudio
+                      ? Volume2
+                      : isImage
+                      ? ImageIcon
+                      : isMultimodal
+                      ? Layers
+                      : isText
+                      ? FileText
+                      : FileSpreadsheet;
+                    const iconTone = isAudio
+                      ? 'bg-amber-50 text-amber-600'
+                      : isImage
+                      ? 'bg-emerald-50 text-emerald-600'
+                      : isMultimodal
+                      ? 'bg-violet-50 text-violet-600'
+                      : isText
+                      ? 'bg-indigo-50 text-indigo-600'
+                      : 'bg-[#EAF6FF] text-sky-600';
+                    const badgeTone = isAudio
+                      ? 'bg-amber-50 text-amber-800'
+                      : isImage
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : isMultimodal
+                      ? 'bg-violet-50 text-violet-700'
+                      : isText
+                      ? 'bg-indigo-50 text-indigo-700'
+                      : 'bg-sky-50 text-sky-700';
                     return (
                       <tr key={ds.uid} className="transition-colors hover:bg-[#F5FAFF]">
                         <td className="whitespace-nowrap px-6 py-3.5 font-medium text-[#101828]">
@@ -260,11 +311,7 @@ export default function DatasetsPage() {
                             className="inline-flex items-center gap-3 hover:text-sky-700"
                           >
                             <div
-                              className={`flex h-8 w-8 items-center justify-center rounded-lg ${
-                                isText
-                                  ? 'bg-indigo-50 text-indigo-600'
-                                  : 'bg-[#EAF6FF] text-sky-600'
-                              }`}
+                              className={`flex h-8 w-8 items-center justify-center rounded-lg ${iconTone}`}
                             >
                               <Icon className="h-4 w-4" />
                             </div>
@@ -278,11 +325,7 @@ export default function DatasetsPage() {
                         </td>
                         <td className="whitespace-nowrap px-4 py-3.5">
                           <span
-                            className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold capitalize ${
-                              isText
-                                ? 'bg-indigo-50 text-indigo-700'
-                                : 'bg-sky-50 text-sky-700'
-                            }`}
+                            className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold capitalize ${badgeTone}`}
                           >
                             {ds.dataset_type}
                           </span>
@@ -290,7 +333,14 @@ export default function DatasetsPage() {
                         <td className="whitespace-nowrap px-4 py-3.5 text-ink-muted">
                           <div>{formatBytes(ds.file_size)}</div>
                           <div className="font-mono text-[11px] text-ink-subtle">
-                            {formatNumber(ds.record_count)} {isText ? 'records' : `rows × ${ds.column_count} cols`}
+                            {formatNumber(ds.record_count)}{' '}
+                            {isImage
+                              ? 'images'
+                              : isMultimodal
+                              ? `records × ${ds.column_count} cols`
+                              : isText
+                              ? 'records'
+                              : `rows × ${ds.column_count} cols`}
                           </div>
                         </td>
                         <td className="whitespace-nowrap px-4 py-3.5">

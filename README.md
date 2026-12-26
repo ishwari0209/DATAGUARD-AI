@@ -35,7 +35,19 @@ Overall Score = 0.30 * Completeness + 0.25 * Uniqueness + 0.25 * Validity + 0.20
 - **Validity (25%)**: `100 * (1 - min(1, (anomaly_rows + invalid_cells) / total_rows))`
 - **Consistency (20%)**: `100 * (1 - min(1, inconsistent_format_cells / total_cells))`
 
-> **Scope Note:** This score measures structural, statistical, and formatting quality—not real-world factual accuracy.
+### Phase 3 — Unified Multi-Modal Platform (Text, Image & Multimodal Pipelines)
+- **Unified Dataset Classification**: Automatically inspects uploaded content, structure, columns, ZIP archives, and image references to route datasets into **Tabular**, **Text**, **Image**, or **Multimodal** pipelines (with manual override when ambiguous).
+- **Text Quality Pipeline**: Missing Text, Duplicate Text (Exact, Normalized, Semantic), Text Noise, Spelling & Grammar, Structure & Label Validation, Text Correction Agent, and Before/After DQS comparison.
+- **Image & Multimodal Pipeline**:
+  - **Safe Ingestion & Preprocessing** (`JPG/JPEG`, `PNG`, `WebP`, `BMP`, `TIFF`, `GIF`, multi-file uploads, and nested ZIP archives with path-traversal, symlink, and zip-bomb protections).
+  - **Shared Image Agents (`Backend/app/agents/image/`)**:
+    - `MissingImageAgent`: missing files, null/broken paths, corrupted/unreadable images, and missing multimodal/annotation references (`Replace Image`, `Remove Row`, `Reject`).
+    - `DuplicateImageAgent`: SHA-256 exact duplicate detection and configurable-threshold 2D DCT pHash near-duplicate detection (with group evidence & mandatory manual review), plus separate `image_label_conflict` detection.
+    - `ImageQualityAgent`: Laplacian-variance blur, low-resolution, tiny images, over/underexposure, extreme aspect ratios, and pixel noise estimation.
+    - `ImageFormatAgent`: unsupported formats, extension mismatches, unusual color modes, and dimension inconsistencies with safe export-only normalization.
+    - `ImageLabelAgent`: validates missing, empty, invalid, and inconsistent labels when annotations exist (skips cleanly on unlabeled datasets).
+    - `ImageCorrectionAgent` & `ImageSupervisor` / `MultimodalSupervisor` (LangGraph `StateGraph`): coordinates shared Image Agents, `DuplicateTextAgent`, and Tabular Agents on multimodal records without double-analyzing any field.
+  - **Before & After DQS Evaluation**: Evaluates `DQS = 0.30 × Completeness + 0.25 × Uniqueness + 0.25 × Validity + 0.20 × Consistency` before correction and only computes the After score after applying corrections to a separate cleaned ZIP export (with `N/A` reporting when dimensions cannot be evaluated).
 
 ---
 
@@ -144,3 +156,13 @@ npm run build
 | `POST` | `/api/analysis/{run_id}/suggestions/bulk-decision` | Firebase Bearer | Bulk approve/reject suggestions |
 | `POST` | `/api/analysis/{run_id}/apply-corrections` | Firebase Bearer | Generate separate cleaned dataset export |
 | `GET` | `/api/analysis/{run_id}/cleaned/download` | Firebase Bearer | Download separate cleaned dataset |
+| `POST` | `/api/datasets/unified/upload` | Firebase Bearer | Upload file(s) or ZIP and classify dataset type |
+| `POST` | `/api/datasets/unified/{pending_id}/confirm` | Firebase Bearer | Confirm/override Tabular, Text, Image, or Multimodal |
+| `GET` | `/api/image-datasets/{dataset_id}/preview` | Firebase Bearer | Paginated image gallery / multimodal preview |
+| `POST` | `/api/image-datasets/{dataset_id}/analyze` | Firebase Bearer | Start Image/Multimodal LangGraph pipeline |
+| `GET` | `/api/image-analysis/{run_id}/results` | Firebase Bearer | Image/Multimodal findings, suggestions & Before/After DQS |
+| `POST` | `/api/image-suggestions/{suggestion_id}/decision` | Firebase Bearer | Approve, reject, edit, or select inline action |
+| `POST` | `/api/image-suggestions/{suggestion_id}/replace-image` | Firebase Bearer | Upload replacement image for missing/corrupted/low-quality item |
+| `POST` | `/api/image-analysis/{run_id}/apply-corrections` | Firebase Bearer | Build separate cleaned ZIP & evaluate After DQS |
+| `POST` | `/api/image-analysis/{run_id}/undo` | Firebase Bearer | Undo applied image/multimodal corrections |
+| `GET` | `/api/image-analysis/{run_id}/cleaned/download` | Firebase Bearer | Download separate cleaned ZIP export |

@@ -11,17 +11,41 @@ import csv
 import io
 import json
 import logging
+import posixpath
 import re
 import time
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from urllib.parse import parse_qs, urlsplit
+
 import pandas as pd
+from PIL import Image, UnidentifiedImageError
 
 logger = logging.getLogger(__name__)
 
 from app.core.config import get_settings
+from app.services.audio_preprocessing import (
+    PREFERRED_AUDIO_COLUMNS,
+    PREFERRED_SPEAKER_COLUMNS,
+    PREFERRED_TRANSCRIPT_COLUMNS,
+    detect_audio_columns,
+)
+from app.services.audio_url_service import (
+    SUPPORTED_AUDIO_EXTENSIONS,
+    detect_audio_signature,
+    validate_audio_magic_bytes,
+    validate_url_syntax,
+)
+from app.services.image_preprocessing import (
+    METADATA_EXTENSIONS,
+    SUPPORTED_IMAGE_EXTENSIONS,
+    detect_multimodal_columns,
+    inspect_zip_manifest,
+)
+from app.services.image_url_service import is_http_or_https_url, validate_url_and_resolve
 from app.services.text_preprocessing import (
     PREFERRED_LABEL_COLUMNS,
     PREFERRED_TEXT_COLUMNS,
@@ -38,9 +62,211 @@ from app.utils.validators import (
     validate_xlsx_structure,
 )
 
-UNIFIED_ALLOWED_EXTENSIONS = {"csv", "xlsx", "xls", "txt", "json", "jsonl"}
+UNIFIED_ALLOWED_EXTENSIONS = {
+    "csv",
+    "xlsx",
+    "xls",
+    "txt",
+    "json",
+    "jsonl",
+    "zip",
+    "bundle",
+    *SUPPORTED_IMAGE_EXTENSIONS,
+    *SUPPORTED_AUDIO_EXTENSIONS,
+}
 TABULAR_SUPPORTED_EXTENSIONS = {"csv", "xlsx", "xls"}
 TEXT_SUPPORTED_EXTENSIONS = {"txt", "csv", "json", "jsonl"}
+IMAGE_SUPPORTED_EXTENSIONS = {*SUPPORTED_IMAGE_EXTENSIONS, "zip", "bundle", "csv", "xlsx", "xls", "json", "jsonl"}
+AUDIO_SUPPORTED_EXTENSIONS = {*SUPPORTED_AUDIO_EXTENSIONS, "zip", "bundle", "csv", "xlsx", "xls", "json", "jsonl"}
+MULTIMODAL_SUPPORTED_EXTENSIONS = {"zip", "bundle", "csv", "xlsx", "xls", "json", "jsonl"}
+
+VIDEO_EXTENSIONS = {"mp4", "avi", "mov", "mkv", "webm", "wmv", "flv"}
+
+AUDIO_URL_EXPLICIT_NAMES = {
+    "audio_url",
+    "sound_url",
+    "recording_url",
+    "clip_url",
+    "speech_url",
+    "voice_url",
+    "mp3_url",
+    "wav_url",
+    "flac_url",
+    "audio_link",
+    "sound_link",
+    "recording_link",
+    "track_url",
+    "podcast_url",
+}
+AUDIO_URL_WEAK_NAMES = {
+    "audio",
+    "audio_file",
+    "audio_path",
+    "audio_src",
+    "sound",
+    "recording",
+    "recording_path",
+    "clip",
+    "clip_path",
+    "speech",
+    "speech_path",
+    "voice",
+    "track",
+    "wav_path",
+    "mp3_path",
+    "media_url",
+}
+_AUDIO_PATH_SEGMENTS = (
+    "/audio/",
+    "/audios/",
+    "/sounds/",
+    "/sound/",
+    "/speech/",
+    "/recordings/",
+    "/recording/",
+    "/clips/",
+    "/voice/",
+    "/voices/",
+    "/podcasts/",
+    "/tracks/",
+)
+
+# Meaningful speaker metadata columns (non-technical attributes that make an audio dataset multimodal)
+SPEAKER_METADATA_COLUMNS = {
+    *PREFERRED_SPEAKER_COLUMNS,
+    "speaker_name",
+    "speaker_gender",
+    "speaker_age",
+    "speaker_accent",
+    "accent",
+    "age_group",
+    "gender",
+    "dialect",
+    "voice",
+    "voice_name",
+    "actor",
+    "actor_name",
+    "narrator_name",
+    "speaker_role",
+    "emotion",
+    "language",
+    "lang",
+    "locale",
+}
+
+# Purely technical identifiers / file references / signal specs (must NOT trigger multimodal on their own)
+TECHNICAL_METADATA_COLUMNS = {
+    "id",
+    "_id",
+    "row_id",
+    "record_id",
+    "doc_id",
+    "file_id",
+    "audio_id",
+    "clip_id",
+    "recording_id",
+    "sample_id",
+    "item_id",
+    "uuid",
+    "guid",
+    "index",
+    "idx",
+    "filename",
+    "file_name",
+    "filepath",
+    "file_path",
+    "path",
+    "rel_path",
+    "relative_path",
+    "url",
+    "src",
+    "format",
+    "ext",
+    "extension",
+    "mime",
+    "mime_type",
+    "mimetype",
+    "content_type",
+    "file_size",
+    "size",
+    "size_bytes",
+    "bytes",
+    "sha256",
+    "md5",
+    "hash",
+    "checksum",
+    "duration",
+    "duration_sec",
+    "duration_seconds",
+    "duration_ms",
+    "length",
+    "length_seconds",
+    "sample_rate",
+    "samplerate",
+    "sr",
+    "channels",
+    "num_channels",
+    "bit_depth",
+    "bitrate",
+    "bit_rate",
+    "codec",
+    "encoding",
+    "created_at",
+    "updated_at",
+    "timestamp",
+    "split",
+}
+
+IMAGE_URL_EXPLICIT_NAMES = {
+    "image_url",
+    "img_url",
+    "photo_url",
+    "thumbnail_url",
+    "thumb_url",
+    "avatar_url",
+    "picture_url",
+    "media_url",
+    "image_link",
+    "img_link",
+    "poster_url",
+    "icon_url",
+    "banner_url",
+}
+IMAGE_URL_WEAK_NAMES = {
+    "image",
+    "img",
+    "photo",
+    "picture",
+    "thumbnail",
+    "thumb",
+    "avatar",
+    "poster",
+    "artwork",
+    "image_src",
+    "img_src",
+    "src",
+    "media",
+}
+WEBSITE_URL_NAMES = {
+    "website",
+    "homepage",
+    "site",
+    "web_url",
+    "page_url",
+    "article_url",
+    "blog_url",
+    "docs_url",
+    "repo_url",
+    "profile_url",
+    "source_url",
+    "landing_url",
+    "referer",
+    "referrer",
+    "wiki_url",
+    "github_url",
+}
+_WEB_PAGE_EXTENSIONS = {"html", "htm", "php", "asp", "aspx", "jsp", "shtml", "cgi", "cfm", "pdf", "md"}
+_IMAGE_PATH_SEGMENTS = ("/images/", "/image/", "/img/", "/imgs/", "/photos/", "/photo/", "/pics/", "/thumbnails/", "/thumb/", "/avatars/", "/avatar/", "/posters/", "/artwork/")
 
 ID_HINT_NAMES = {"id", "_id", "row_id", "user_id", "record_id", "doc_id", "uuid", "index"}
 TABULAR_HINT_COLUMNS = {
@@ -102,13 +328,44 @@ TEXT_PIPELINE_AGENTS = [
     "Text Supervisor Agent",
 ]
 
+IMAGE_PIPELINE_AGENTS = [
+    "Missing Image Detection Agent",
+    "Duplicate Image Detection Agent",
+    "Image Quality Detection Agent",
+    "Image Format & Consistency Agent",
+    "Image Label Validation Agent",
+    "Image Correction Agent",
+    "Image Supervisor Agent",
+]
+
+AUDIO_PIPELINE_AGENTS = [
+    "Audio Integrity Agent",
+    "Audio Duplicate Agent",
+    "Audio Signal Quality Agent",
+    "Audio Metadata Agent",
+    "Audio Correction Agent",
+    "Audio Supervisor Agent",
+]
+
+MULTIMODAL_PIPELINE_AGENTS = [
+    "Missing Image Detection Agent",
+    "Duplicate Image Detection Agent",
+    "Image Quality Detection Agent",
+    "Image Format & Consistency Agent",
+    "Image Label Validation Agent",
+    "Duplicate Text Detection Agent",
+    "Tabular Duplicate & Metadata Agents",
+    "Image & Multimodal Correction Agent",
+    "Multimodal Supervisor Agent",
+]
+
 
 @dataclass
 class DatasetClassificationResult:
     filename: str
     file_type: str
     file_size: int
-    detected_type: str  # "tabular" | "text" | "ambiguous"
+    detected_type: str  # "tabular" | "text" | "image" | "audio" | "multimodal" | "ambiguous"
     confidence: Optional[float]  # None when ambiguous or unreliable
     is_ambiguous: bool
     is_mixed: bool
@@ -116,6 +373,8 @@ class DatasetClassificationResult:
     supported_types: List[str]
     recommended_text_column: Optional[str] = None
     recommended_label_column: Optional[str] = None
+    recommended_image_column: Optional[str] = None
+    recommended_audio_column: Optional[str] = None
     available_columns: List[str] = field(default_factory=list)
     signals: Dict[str, Any] = field(default_factory=dict)
     sample_preview: List[Dict[str, Any]] = field(default_factory=list)
@@ -125,12 +384,12 @@ def _validate_unified_bytes(raw_filename: Optional[str], content: bytes) -> tupl
     display_name = sanitize_display_filename(raw_filename)
     if "." not in display_name:
         raise DatasetValidationError(
-            "Invalid filename. Supported formats: CSV, XLSX, XLS, TXT, JSON, JSONL."
+            "Invalid filename. Supported formats: CSV, XLSX, XLS, TXT, JSON, JSONL, ZIP, JPG, PNG, WebP, BMP, TIFF, GIF, WAV, MP3, FLAC, OGG, M4A, AAC, WMA, AIFF, OPUS."
         )
     ext = Path(display_name).suffix.lower().lstrip(".")
     if ext not in UNIFIED_ALLOWED_EXTENSIONS:
         raise DatasetValidationError(
-            f"Unsupported file format '.{ext}'. Allowed formats: CSV, XLSX, XLS, TXT, JSON, JSONL."
+            f"Unsupported file format '.{ext}'. Allowed formats: CSV, XLSX, XLS, TXT, JSON, JSONL, ZIP, JPG, PNG, WebP, BMP, TIFF, GIF, WAV, MP3, FLAC, OGG, M4A, AAC, WMA, AIFF, OPUS."
         )
 
     settings = get_settings()
@@ -150,6 +409,18 @@ def _validate_unified_bytes(raw_filename: Optional[str], content: bytes) -> tupl
             raise DatasetValidationError(
                 "Invalid .xls file content. File does not match legacy Excel format."
             )
+    elif ext in {"zip", "bundle"}:
+        if not (content.startswith(b"PK\x03\x04") or content.startswith(b"PK\x05\x06")):
+            raise DatasetValidationError(
+                "Invalid .zip archive content. File does not match ZIP signature."
+            )
+        inspect_zip_manifest(content)
+    elif ext in SUPPORTED_IMAGE_EXTENSIONS:
+        # Image bytes are binary; size validation already passed. Integrity is inspected during classification/preprocessing.
+        pass
+    elif ext in SUPPORTED_AUDIO_EXTENSIONS:
+        # Audio bytes are binary; size validation already passed. Signature is inspected during classification.
+        pass
     else:
         for sig in BINARY_SIGNATURES:
             if content.startswith(sig):
@@ -172,6 +443,12 @@ def validate_unified_upload_only(raw_filename: Optional[str], content: bytes) ->
         supported = ["tabular"]
     elif ext in {"txt", "json", "jsonl"}:
         supported = ["text"]
+    elif ext in SUPPORTED_IMAGE_EXTENSIONS:
+        supported = ["image"]
+    elif ext in SUPPORTED_AUDIO_EXTENSIONS:
+        supported = ["audio"]
+    elif ext in {"zip", "bundle"}:
+        supported = ["audio", "image", "multimodal", "tabular", "text"]
     else:
         supported = ["tabular", "text"]
     return display_name, ext, supported
@@ -234,7 +511,11 @@ def _profile_column_values(col_name: str, values: List[Any]) -> Dict[str, Any]:
     elif (
         avg_words >= 4.5
         or long_text_ratio >= 0.35
-        or (col_low in PREFERRED_TEXT_COLUMNS and avg_words >= 2.5 and num_ratio < 0.25)
+        or (
+            (col_low in PREFERRED_TEXT_COLUMNS or col_low in PREFERRED_TRANSCRIPT_COLUMNS)
+            and avg_words >= 2.5
+            and num_ratio < 0.25
+        )
     ):
         role = "free_text"
     else:
@@ -429,6 +710,1437 @@ def _classify_dataframe_columns(
     }
 
 
+def _classify_url_cell(val: Any) -> str:
+    """Classify a non-empty cell value into image URL, website URL, generic HTTP URL, or non-URL."""
+    s = "" if val is None else str(val).strip()
+    if not s:
+        return "empty"
+    low = s.lower()
+    if not (low.startswith("http://") or low.startswith("https://")):
+        if "://" in low or low.startswith(("www.", "//")):
+            return "non_http_url"
+        return "non_url"
+    try:
+        parsed = urlsplit(s)
+    except Exception:
+        return "malformed_url"
+    if not parsed.netloc:
+        return "malformed_url"
+
+    path_low = (parsed.path or "").lower()
+    ext = Path(path_low).suffix.lower().lstrip(".")
+    if ext in SUPPORTED_IMAGE_EXTENSIONS:
+        return "explicit_image_url"
+    if ext in _WEB_PAGE_EXTENSIONS:
+        return "website_url"
+
+    qs = parse_qs(parsed.query or "")
+    for param in ("format", "fm", "ext", "image_format"):
+        vals = [v.lower() for v in qs.get(param, [])]
+        if any(v in SUPPORTED_IMAGE_EXTENSIONS for v in vals):
+            return "image_query_url"
+    if ("auto" in qs and "format" in qs.get("auto", [])) or ("fit" in qs and ("w" in qs or "h" in qs)):
+        return "image_query_url"
+
+    if any(seg in path_low for seg in _IMAGE_PATH_SEGMENTS):
+        return "image_path_url"
+
+    if path_low in {"", "/"} and not parsed.query:
+        return "website_url"
+    return "generic_http_url"
+
+
+def _quick_probe_url_is_image(sample_urls: List[str]) -> bool:
+    """Optional ultra-fast bounded header probe only for ambiguous extensionless URL columns."""
+    import httpx
+
+    for u in sample_urls[:2]:
+        ok, _, _, _ = validate_url_and_resolve(u)
+        if not ok:
+            continue
+        try:
+            with httpx.Client(follow_redirects=False, timeout=httpx.Timeout(1.5), trust_env=False) as client:
+                with client.stream("GET", u) as resp:
+                    if resp.status_code == 200:
+                        ct = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                        if ct.startswith("image/") and "svg" not in ct:
+                            return True
+        except Exception:
+            continue
+    return False
+
+
+def detect_url_image_columns(
+    columns: List[str],
+    rows: List[Dict[str, Any]],
+    *,
+    allow_content_probe: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Detect whether structured records contain an HTTP/HTTPS image URL column (distinguishing websites)."""
+    if not columns or not rows:
+        return None
+
+    best: Optional[Dict[str, Any]] = None
+    sample_rows = rows[:200]
+
+    for col in columns:
+        col_low = col.strip().lower()
+        non_empty = [
+            str(r.get(col)).strip()
+            for r in sample_rows
+            if r.get(col) is not None and str(r.get(col)).strip() != ""
+        ]
+        if not non_empty:
+            continue
+
+        counts: Dict[str, int] = {
+            "explicit_image_url": 0,
+            "image_query_url": 0,
+            "image_path_url": 0,
+            "generic_http_url": 0,
+            "website_url": 0,
+            "non_http_url": 0,
+            "malformed_url": 0,
+            "non_url": 0,
+        }
+        generic_http_samples: List[str] = []
+        for s in non_empty:
+            kind = _classify_url_cell(s)
+            counts[kind] = counts.get(kind, 0) + 1
+            if kind == "generic_http_url" and len(generic_http_samples) < 2 and is_http_or_https_url(s):
+                generic_http_samples.append(s)
+
+        n = len(non_empty)
+        http_count = (
+            counts["explicit_image_url"]
+            + counts["image_query_url"]
+            + counts["image_path_url"]
+            + counts["generic_http_url"]
+            + counts["website_url"]
+        )
+        if http_count == 0:
+            continue
+
+        explicit_ratio = counts["explicit_image_url"] / n
+        pattern_count = counts["explicit_image_url"] + counts["image_query_url"] + counts["image_path_url"]
+        pattern_ratio = pattern_count / n
+        website_ratio = counts["website_url"] / n
+        is_explicit_col = col_low in IMAGE_URL_EXPLICIT_NAMES
+        is_weak_col = col_low in IMAGE_URL_WEAK_NAMES
+        is_website_col = col_low in WEBSITE_URL_NAMES
+
+        if is_website_col and explicit_ratio < 0.50:
+            continue
+
+        qualified = False
+        probe_confirmed = False
+        if is_explicit_col and website_ratio < 0.70 and (http_count >= 1):
+            qualified = True
+        elif is_weak_col and website_ratio < 0.50 and (pattern_count >= 1 or (http_count / n >= 0.40)):
+            qualified = True
+        elif (explicit_ratio >= 0.50 or pattern_ratio >= 0.60) and website_ratio < 0.30:
+            qualified = True
+        elif allow_content_probe and not is_website_col and generic_http_samples and website_ratio < 0.30:
+            if _quick_probe_url_is_image(generic_http_samples):
+                qualified = True
+                probe_confirmed = True
+
+        if not qualified:
+            continue
+
+        score = (
+            explicit_ratio * 5.0
+            + pattern_ratio * 3.0
+            + (2.5 if is_explicit_col else (1.5 if is_weak_col else 0.0))
+            + (2.0 if probe_confirmed else 0.0)
+            - website_ratio * 4.0
+        )
+        if best is None or score > best["score"]:
+            best = {
+                "column": col,
+                "score": round(score, 3),
+                "non_empty_count": n,
+                "http_count": http_count,
+                "explicit_image_count": counts["explicit_image_url"],
+                "pattern_image_count": pattern_count,
+                "website_count": counts["website_url"],
+                "malformed_or_other_url_count": counts["non_http_url"] + counts["malformed_url"] + counts["non_url"],
+                "probe_confirmed": probe_confirmed,
+            }
+
+    return best
+
+
+def _classify_url_image_dataset(
+    *,
+    display_name: str,
+    ext: str,
+    file_size: int,
+    columns: List[str],
+    rows: List[Dict[str, Any]],
+    fallback_supported: List[str],
+) -> Optional[DatasetClassificationResult]:
+    """Classify structured CSV/XLSX/JSON/JSONL datasets with image URLs into IMAGE or MULTIMODAL."""
+    url_info = detect_url_image_columns(columns, rows, allow_content_probe=False)
+    if not url_info:
+        return None
+
+    img_col = url_info["column"]
+    col_detect = detect_multimodal_columns(
+        columns=columns,
+        rows=rows,
+        available_image_paths=[],
+        requested_image_col=img_col,
+    )
+    txt_col = col_detect.get("text_column")
+    lbl_col = col_detect.get("label_column")
+
+    meaningful_other_cols: List[str] = []
+    for c in columns:
+        if c == img_col:
+            continue
+        clow = c.strip().lower()
+        if clow in ID_HINT_NAMES or (clow.endswith("_id") and clow not in PREFERRED_TEXT_COLUMNS):
+            continue
+        # Only count columns that hold meaningful metadata values (or explicit text/label fields)
+        has_vals = any(r.get(c) is not None and str(r.get(c)).strip() != "" for r in rows[:200])
+        if has_vals or c in {txt_col, lbl_col}:
+            meaningful_other_cols.append(c)
+
+    if meaningful_other_cols:
+        detected_type = "multimodal"
+        supported_ordered = ["multimodal", "image", *[t for t in fallback_supported if t not in {"multimodal", "image"}]]
+        reason = (
+            f"Detected image URL column '{img_col}' ({url_info['http_count']} HTTP/HTTPS URL(s) across "
+            f"{len(rows)} sampled row(s)) paired with metadata column(s): {', '.join(meaningful_other_cols[:6])}."
+        )
+    else:
+        detected_type = "image"
+        supported_ordered = ["image", "multimodal", *[t for t in fallback_supported if t not in {"multimodal", "image"}]]
+        reason = (
+            f"Detected URL-based image collection in column '{img_col}' "
+            f"({url_info['http_count']} HTTP/HTTPS URL(s)) with no meaningful additional metadata columns."
+        )
+
+    valid_http_ratio = url_info["http_count"] / max(1, url_info["non_empty_count"])
+    pattern_bonus = 0.06 if (url_info["explicit_image_count"] > 0 or url_info["pattern_image_count"] > 0) else 0.0
+    confidence = round(min(0.96, max(0.76, 0.80 + 0.10 * valid_http_ratio + pattern_bonus)), 2)
+
+    preview = [
+        {k: (None if v is None else str(v)[:180]) for k, v in r.items()}
+        for r in rows[:8]
+    ]
+    return DatasetClassificationResult(
+        filename=display_name,
+        file_type=ext,
+        file_size=file_size,
+        detected_type=detected_type,
+        confidence=confidence,
+        is_ambiguous=False,
+        is_mixed=bool(meaningful_other_cols),
+        classification_reason=reason,
+        supported_types=supported_ordered,
+        recommended_image_column=img_col,
+        recommended_text_column=txt_col,
+        recommended_label_column=lbl_col,
+        available_columns=columns,
+        signals={
+            "is_url_dataset": True,
+            "image_url_column": img_col,
+            "image_count": len(rows),
+            "http_url_count": url_info["http_count"],
+            "explicit_image_url_count": url_info["explicit_image_count"],
+            "metadata_columns": meaningful_other_cols,
+            "formats": ["URL"],
+        },
+        sample_preview=preview,
+    )
+
+
+def _is_speaker_metadata_column(col_name: str) -> bool:
+    clow = col_name.strip().lower()
+    if clow in SPEAKER_METADATA_COLUMNS:
+        return True
+    return any(tok in clow for tok in ("speaker", "narrator", "accent", "voice_id", "actor_id"))
+
+
+def _is_technical_audio_column(col_name: str) -> bool:
+    """Return True for pure technical identifiers, file references, and audio signal specs."""
+    clow = col_name.strip().lower()
+    if _is_speaker_metadata_column(clow):
+        return False
+    if clow in TECHNICAL_METADATA_COLUMNS or clow in ID_HINT_NAMES:
+        return True
+    if clow.endswith("_id") and clow not in PREFERRED_TEXT_COLUMNS and clow not in PREFERRED_TRANSCRIPT_COLUMNS:
+        return True
+    return False
+
+
+def _classify_audio_url_cell(val: Any) -> str:
+    """Classify a non-empty cell value into audio URL, image URL, website URL, generic HTTP URL, or non-URL."""
+    s = "" if val is None else str(val).strip()
+    if not s:
+        return "empty"
+    low = s.lower()
+    if not (low.startswith("http://") or low.startswith("https://")):
+        if "://" in low or low.startswith(("www.", "//")):
+            return "non_http_url"
+        return "non_url"
+    try:
+        parsed = urlsplit(s)
+    except Exception:
+        return "malformed_url"
+    if not parsed.netloc:
+        return "malformed_url"
+
+    path_low = (parsed.path or "").lower()
+    ext = Path(path_low).suffix.lower().lstrip(".")
+    if ext in SUPPORTED_AUDIO_EXTENSIONS:
+        return "explicit_audio_url"
+    if ext in SUPPORTED_IMAGE_EXTENSIONS:
+        return "image_url"
+    if ext in VIDEO_EXTENSIONS:
+        return "video_url"
+    if ext in _WEB_PAGE_EXTENSIONS:
+        return "website_url"
+
+    qs = parse_qs(parsed.query or "")
+    for param in ("format", "fm", "ext", "audio_format"):
+        vals = [v.lower() for v in qs.get(param, [])]
+        if any(v in SUPPORTED_AUDIO_EXTENSIONS for v in vals):
+            return "audio_query_url"
+
+    if any(seg in path_low for seg in _AUDIO_PATH_SEGMENTS):
+        return "audio_path_url"
+
+    if path_low in {"", "/"} and not parsed.query:
+        return "website_url"
+    return "generic_http_url"
+
+
+def detect_url_audio_columns(
+    columns: List[str],
+    rows: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Detect whether structured records contain an HTTP/HTTPS audio URL column.
+
+    Distinguishes audio URLs from ordinary website URLs and image URLs without downloading
+    files during classification. Validates URL syntax using Phase 1 audio_url_service.
+    """
+    if not columns or not rows:
+        return None
+
+    best: Optional[Dict[str, Any]] = None
+    sample_rows = rows[:200]
+
+    for col in columns:
+        col_low = col.strip().lower()
+        non_empty = [
+            str(r.get(col)).strip()
+            for r in sample_rows
+            if r.get(col) is not None and str(r.get(col)).strip() != ""
+        ]
+        if not non_empty:
+            continue
+
+        counts: Dict[str, int] = {
+            "explicit_audio_url": 0,
+            "audio_query_url": 0,
+            "audio_path_url": 0,
+            "image_url": 0,
+            "video_url": 0,
+            "generic_http_url": 0,
+            "website_url": 0,
+            "non_http_url": 0,
+            "malformed_url": 0,
+            "non_url": 0,
+        }
+        seen_urls: set[str] = set()
+        valid_syntax_count = 0
+        invalid_syntax_count = 0
+
+        for s in non_empty:
+            kind = _classify_audio_url_cell(s)
+            counts[kind] = counts.get(kind, 0) + 1
+            if kind in {
+                "explicit_audio_url",
+                "audio_query_url",
+                "audio_path_url",
+                "generic_http_url",
+            } and s not in seen_urls:
+                seen_urls.add(s)
+                ok, _, _ = validate_url_syntax(s)
+                if ok:
+                    valid_syntax_count += 1
+                else:
+                    invalid_syntax_count += 1
+
+        n = len(non_empty)
+        audio_http_count = (
+            counts["explicit_audio_url"]
+            + counts["audio_query_url"]
+            + counts["audio_path_url"]
+            + counts["generic_http_url"]
+        )
+        total_http = audio_http_count + counts["website_url"] + counts["image_url"] + counts["video_url"]
+        if total_http == 0 or audio_http_count == 0:
+            continue
+
+        explicit_ratio = counts["explicit_audio_url"] / n
+        pattern_count = counts["explicit_audio_url"] + counts["audio_query_url"] + counts["audio_path_url"]
+        pattern_ratio = pattern_count / n
+        website_ratio = counts["website_url"] / n
+        image_ratio = counts["image_url"] / n
+        is_explicit_col = col_low in AUDIO_URL_EXPLICIT_NAMES
+        is_weak_col = col_low in AUDIO_URL_WEAK_NAMES
+        is_website_col = col_low in WEBSITE_URL_NAMES
+
+        # Reject website-only or image-URL columns
+        if is_website_col and explicit_ratio < 0.50:
+            continue
+        if image_ratio >= 0.40 and explicit_ratio < 0.50:
+            continue
+
+        qualified = False
+        if is_explicit_col and website_ratio < 0.70 and image_ratio < 0.50 and audio_http_count >= 1:
+            qualified = True
+        elif is_weak_col and website_ratio < 0.50 and image_ratio < 0.40 and (
+            pattern_count >= 1 or (audio_http_count / n >= 0.40)
+        ):
+            qualified = True
+        elif (explicit_ratio >= 0.50 or pattern_ratio >= 0.60) and website_ratio < 0.30 and image_ratio < 0.30:
+            qualified = True
+
+        if not qualified:
+            continue
+
+        score = (
+            explicit_ratio * 5.0
+            + pattern_ratio * 3.0
+            + (2.5 if is_explicit_col else (1.5 if is_weak_col else 0.0))
+            - website_ratio * 4.0
+            - image_ratio * 4.0
+        )
+        if best is None or score > best["score"]:
+            best = {
+                "column": col,
+                "score": round(score, 3),
+                "non_empty_count": n,
+                "unique_url_count": len(seen_urls),
+                "http_count": audio_http_count,
+                "valid_syntax_count": valid_syntax_count,
+                "invalid_syntax_count": invalid_syntax_count,
+                "explicit_audio_count": counts["explicit_audio_url"],
+                "pattern_audio_count": pattern_count,
+                "website_count": counts["website_url"],
+                "image_url_count": counts["image_url"],
+                "malformed_or_other_url_count": (
+                    counts["non_http_url"] + counts["malformed_url"] + counts["non_url"]
+                ),
+            }
+
+    return best
+
+
+def _analyze_audio_metadata_multimodality(
+    columns: List[str],
+    rows: List[Dict[str, Any]],
+    audio_col: Optional[str],
+) -> Dict[str, Any]:
+    """Inspect metadata columns paired with audio to distinguish AUDIO vs MULTIMODAL.
+
+    Technical identifiers, file references, and signal specs (id, audio_id, filename,
+    file_path, format, duration, sample_rate, etc.) do NOT make a dataset multimodal.
+    """
+    sample_rows = rows[:200]
+    transcript_cols: List[str] = []
+    speaker_cols: List[str] = []
+    image_ref_cols: List[str] = []
+    video_ref_cols: List[str] = []
+    meaningful_other_cols: List[str] = []
+    technical_cols: List[str] = []
+
+    for col in columns:
+        if col == audio_col:
+            continue
+        clow = col.strip().lower()
+        non_empty = [
+            str(r.get(col)).strip()
+            for r in sample_rows
+            if r.get(col) is not None and str(r.get(col)).strip() != ""
+        ]
+        if _is_technical_audio_column(col):
+            technical_cols.append(col)
+            continue
+        if not non_empty:
+            continue
+
+        # Check video/image references in other columns
+        vid_hits = sum(
+            1
+            for s in non_empty
+            if Path(urlsplit(s).path).suffix.lower().lstrip(".") in VIDEO_EXTENSIONS
+        )
+        img_hits = sum(
+            1
+            for s in non_empty
+            if Path(urlsplit(s).path).suffix.lower().lstrip(".") in SUPPORTED_IMAGE_EXTENSIONS
+        )
+        if vid_hits > 0 and vid_hits / len(non_empty) >= 0.30:
+            video_ref_cols.append(col)
+            continue
+        if img_hits > 0 and img_hits / len(non_empty) >= 0.30:
+            image_ref_cols.append(col)
+            continue
+
+        if _is_speaker_metadata_column(col):
+            speaker_cols.append(col)
+            continue
+
+        profile = _profile_column_values(col, non_empty)
+        if (
+            clow in PREFERRED_TRANSCRIPT_COLUMNS
+            or clow in PREFERRED_TEXT_COLUMNS
+            or profile["role"] == "free_text"
+        ):
+            transcript_cols.append(col)
+            continue
+
+        meaningful_other_cols.append(col)
+
+    is_multimodal = bool(
+        transcript_cols
+        or speaker_cols
+        or image_ref_cols
+        or video_ref_cols
+        or meaningful_other_cols
+    )
+    reasons_parts: List[str] = []
+    if transcript_cols:
+        reasons_parts.append(f"transcript/text column(s): {', '.join(transcript_cols[:3])}")
+    if speaker_cols:
+        reasons_parts.append(f"speaker metadata column(s): {', '.join(speaker_cols[:3])}")
+    if image_ref_cols:
+        reasons_parts.append(f"image reference column(s): {', '.join(image_ref_cols[:2])}")
+    if video_ref_cols:
+        reasons_parts.append(f"video reference column(s): {', '.join(video_ref_cols[:2])}")
+    if meaningful_other_cols:
+        reasons_parts.append(f"structured metadata column(s): {', '.join(meaningful_other_cols[:4])}")
+
+    return {
+        "is_multimodal": is_multimodal,
+        "transcript_cols": transcript_cols,
+        "speaker_cols": speaker_cols,
+        "image_ref_cols": image_ref_cols,
+        "video_ref_cols": video_ref_cols,
+        "meaningful_other_cols": meaningful_other_cols,
+        "technical_cols": technical_cols,
+        "summary": "; ".join(reasons_parts),
+    }
+
+
+def _classify_url_audio_dataset(
+    *,
+    display_name: str,
+    ext: str,
+    file_size: int,
+    columns: List[str],
+    rows: List[Dict[str, Any]],
+    fallback_supported: List[str],
+) -> Optional[DatasetClassificationResult]:
+    """Classify structured CSV/XLSX/JSON/JSONL datasets with audio URLs into AUDIO or MULTIMODAL."""
+    url_info = detect_url_audio_columns(columns, rows)
+    if not url_info:
+        return None
+
+    aud_col = url_info["column"]
+    col_detect = detect_audio_columns(
+        columns=columns,
+        rows=rows,
+        available_audio_paths=[],
+        requested_audio_col=aud_col,
+    )
+    txt_col = col_detect.get("transcript_column")
+    lbl_col = col_detect.get("label_column")
+    mm_info = _analyze_audio_metadata_multimodality(columns, rows, aud_col)
+
+    if mm_info["is_multimodal"]:
+        detected_type = "multimodal"
+        supported_ordered = [
+            "multimodal",
+            "audio",
+            *[t for t in fallback_supported if t not in {"multimodal", "audio"}],
+        ]
+        reason = (
+            f"Multimodal audio URL dataset detected: audio URL column '{aud_col}' "
+            f"({url_info['http_count']} HTTP/HTTPS URL(s), {url_info['valid_syntax_count']} valid syntax) "
+            f"paired with {mm_info['summary']}."
+        )
+    else:
+        detected_type = "audio"
+        supported_ordered = [
+            "audio",
+            "multimodal",
+            *[t for t in fallback_supported if t not in {"audio", "multimodal"}],
+        ]
+        tech_note = (
+            f" (ignoring technical column(s): {', '.join(mm_info['technical_cols'][:4])})"
+            if mm_info["technical_cols"]
+            else ""
+        )
+        reason = (
+            f"Audio URL collection detected in column '{aud_col}' "
+            f"({url_info['http_count']} HTTP/HTTPS URL(s), {url_info['unique_url_count']} unique){tech_note}."
+        )
+
+    valid_http_ratio = url_info["http_count"] / max(1, url_info["non_empty_count"])
+    pattern_bonus = 0.06 if (url_info["explicit_audio_count"] > 0 or url_info["pattern_audio_count"] > 0) else 0.0
+    confidence = round(min(0.96, max(0.76, 0.80 + 0.10 * valid_http_ratio + pattern_bonus)), 2)
+
+    preview = [
+        {k: (None if v is None else str(v)[:180]) for k, v in r.items()}
+        for r in rows[:8]
+    ]
+    return DatasetClassificationResult(
+        filename=display_name,
+        file_type=ext,
+        file_size=file_size,
+        detected_type=detected_type,
+        confidence=confidence,
+        is_ambiguous=False,
+        is_mixed=mm_info["is_multimodal"],
+        classification_reason=reason,
+        supported_types=supported_ordered,
+        recommended_audio_column=aud_col,
+        recommended_text_column=txt_col,
+        recommended_label_column=lbl_col,
+        recommended_image_column=mm_info["image_ref_cols"][0] if mm_info["image_ref_cols"] else None,
+        available_columns=columns,
+        signals={
+            "is_url_dataset": True,
+            "modality": "audio_url",
+            "audio_url_column": aud_col,
+            "audio_count": len(rows),
+            "http_url_count": url_info["http_count"],
+            "unique_url_count": url_info["unique_url_count"],
+            "valid_url_syntax_count": url_info["valid_syntax_count"],
+            "invalid_url_syntax_count": url_info["invalid_syntax_count"],
+            "explicit_audio_url_count": url_info["explicit_audio_count"],
+            "transcript_columns": mm_info["transcript_cols"],
+            "speaker_columns": mm_info["speaker_cols"],
+            "image_reference_columns": mm_info["image_ref_cols"],
+            "video_reference_columns": mm_info["video_ref_cols"],
+            "technical_columns": mm_info["technical_cols"],
+            "metadata_columns": mm_info["meaningful_other_cols"],
+            "formats": ["URL"],
+        },
+        sample_preview=preview,
+    )
+
+
+def _parse_metadata_sample_from_bytes(meta_bytes: bytes, ext: str) -> tuple[List[str], List[Dict[str, Any]]]:
+    if ext == "csv":
+        decoded, _, _, _ = decode_text_bytes(meta_bytes[:2097152])
+        reader = csv.DictReader(io.StringIO(decoded, newline=""))
+        cols = [str(c) for c in (reader.fieldnames or []) if c is not None]
+        rows = [{c: row.get(c) for c in cols} for _, row in zip(range(200), reader)]
+        return cols, rows
+    if ext in {"xlsx", "xls"}:
+        engine = "openpyxl" if ext == "xlsx" else "xlrd"
+        df = pd.read_excel(io.BytesIO(meta_bytes), engine=engine, nrows=200)
+        cols = [str(c) for c in df.columns]
+        rows = df.where(pd.notna(df), None).to_dict(orient="records")
+        return cols, rows
+    if ext == "json":
+        decoded, _, _, _ = decode_text_bytes(meta_bytes)
+        parsed = json.loads(decoded)
+        if isinstance(parsed, dict):
+            for wrapper in ("records", "data", "items", "rows", "annotations", "images"):
+                if isinstance(parsed.get(wrapper), list):
+                    parsed = parsed[wrapper]
+                    break
+            else:
+                parsed = [parsed]
+        rows = [dict(item) for item in (parsed[:200] if isinstance(parsed, list) else []) if isinstance(item, dict)]
+        cols = list(dict.fromkeys(k for r in rows for k in r.keys()))
+        return cols, rows
+    if ext == "jsonl":
+        decoded, _, _, _ = decode_text_bytes(meta_bytes[:2097152])
+        rows = []
+        for line in decoded.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    rows.append(obj)
+                    if len(rows) >= 200:
+                        break
+            except json.JSONDecodeError:
+                continue
+        cols = list(dict.fromkeys(k for r in rows for k in r.keys()))
+        return cols, rows
+    return [], []
+
+
+def _probe_image_bytes(img_bytes: bytes) -> Dict[str, Any]:
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as img:
+            fmt = img.format
+            w, h = img.size
+            mode = img.mode
+            img.verify()
+        return {"readable": True, "format": fmt, "width": w, "height": h, "color_mode": mode}
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
+        return {"readable": False, "error": str(exc)}
+
+
+def _classify_single_image(display_name: str, ext: str, content: bytes) -> DatasetClassificationResult:
+    probe = _probe_image_bytes(content)
+    if probe.get("readable"):
+        return DatasetClassificationResult(
+            filename=display_name,
+            file_type=ext,
+            file_size=len(content),
+            detected_type="image",
+            confidence=0.98,
+            is_ambiguous=False,
+            is_mixed=False,
+            classification_reason=(
+                f"Valid {probe.get('format') or ext.upper()} image file "
+                f"({probe.get('width')}×{probe.get('height')}, mode {probe.get('color_mode')})."
+            ),
+            supported_types=["image"],
+            signals={
+                "image_count": 1,
+                "readable_sampled": 1,
+                "corrupted_sampled": 0,
+                "formats": [probe.get("format")],
+                "dimensions": f"{probe.get('width')}x{probe.get('height')}",
+                "color_mode": probe.get("color_mode"),
+            },
+            sample_preview=[
+                {
+                    "filename": display_name,
+                    "format": probe.get("format"),
+                    "dimensions": f"{probe.get('width')}x{probe.get('height')}",
+                    "color_mode": probe.get("color_mode"),
+                    "status": "readable",
+                }
+            ],
+        )
+
+    return DatasetClassificationResult(
+        filename=display_name,
+        file_type=ext,
+        file_size=len(content),
+        detected_type="image",
+        confidence=0.62,
+        is_ambiguous=True,
+        is_mixed=False,
+        classification_reason=(
+            f"Uploaded file has image extension '.{ext}' but failed image decoding ({probe.get('error')}). "
+            "Confirm Image pipeline to inspect and flag corruption."
+        ),
+        supported_types=["image"],
+        signals={
+            "image_count": 1,
+            "readable_sampled": 0,
+            "corrupted_sampled": 1,
+            "probe_error": probe.get("error"),
+        },
+        sample_preview=[
+            {
+                "filename": display_name,
+                "format": ext.upper(),
+                "dimensions": "N/A",
+                "color_mode": "N/A",
+                "status": "corrupted_or_unreadable",
+            }
+        ],
+    )
+
+
+def _classify_single_audio(display_name: str, ext: str, content: bytes) -> DatasetClassificationResult:
+    head = content[:512]
+    sig_ok, sig_fmt, sig_err = validate_audio_magic_bytes(head, ext)
+    canonical_ext = "AIFF" if ext == "aif" else ext.upper()
+
+    if sig_ok and sig_fmt:
+        mismatch = sig_fmt != canonical_ext
+        conf = 0.86 if mismatch else 0.98
+        mismatch_note = (
+            f" Note: file extension is '.{ext}', but container signature indicates {sig_fmt}."
+            if mismatch
+            else ""
+        )
+        return DatasetClassificationResult(
+            filename=display_name,
+            file_type=ext,
+            file_size=len(content),
+            detected_type="audio",
+            confidence=conf,
+            is_ambiguous=False,
+            is_mixed=False,
+            classification_reason=(
+                f"Valid {sig_fmt} audio file detected from container signature "
+                f"({len(content):,} bytes).{mismatch_note}"
+            ),
+            supported_types=["audio"],
+            signals={
+                "audio_count": 1,
+                "readable_sampled": 1,
+                "corrupted_sampled": 0,
+                "formats": [sig_fmt],
+                "declared_extension": canonical_ext,
+                "signature_verified": True,
+                "format_mismatch": mismatch,
+            },
+            sample_preview=[
+                {
+                    "filename": display_name,
+                    "format": sig_fmt,
+                    "declared_extension": canonical_ext,
+                    "size_bytes": str(len(content)),
+                    "status": "format_mismatch" if mismatch else "valid_signature",
+                }
+            ],
+        )
+
+    return DatasetClassificationResult(
+        filename=display_name,
+        file_type=ext,
+        file_size=len(content),
+        detected_type="audio",
+        confidence=0.60,
+        is_ambiguous=True,
+        is_mixed=False,
+        classification_reason=(
+            f"Uploaded file has audio extension '.{ext}' but failed audio signature validation "
+            f"({sig_err}). Confirm Audio pipeline to inspect and flag corruption."
+        ),
+        supported_types=["audio"],
+        signals={
+            "audio_count": 1,
+            "readable_sampled": 0,
+            "corrupted_sampled": 1,
+            "declared_extension": canonical_ext,
+            "signature_verified": False,
+            "probe_error": sig_err,
+        },
+        sample_preview=[
+            {
+                "filename": display_name,
+                "format": canonical_ext,
+                "size_bytes": str(len(content)),
+                "status": "corrupted_or_unreadable",
+            }
+        ],
+    )
+
+
+def _classify_audio_zip(
+    *,
+    display_name: str,
+    ext: str,
+    content: bytes,
+    audio_entries: List[str],
+    image_entries: List[str],
+    video_entries: List[str],
+    metadata_entries: List[str],
+    other_entries: List[str],
+) -> DatasetClassificationResult:
+    """Safely classify ZIP archives containing audio files without extracting archive members."""
+    sampled_audio = audio_entries[:30]
+    readable_count = 0
+    corrupted_count = 0
+    formats_seen: set[str] = set()
+    sample_audio_rows: List[Dict[str, Any]] = []
+
+    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+        for rel in sampled_audio:
+            decl_ext = Path(rel).suffix.lower().lstrip(".")
+            try:
+                with zf.open(rel, "r") as fh:
+                    head = fh.read(512)
+                sig_ok, sig_fmt, _ = validate_audio_magic_bytes(head, decl_ext)
+            except Exception:
+                sig_ok, sig_fmt = False, None
+
+            if sig_ok and sig_fmt:
+                readable_count += 1
+                formats_seen.add(sig_fmt)
+                if len(sample_audio_rows) < 8:
+                    sample_audio_rows.append(
+                        {
+                            "path": rel,
+                            "format": sig_fmt,
+                            "declared_extension": decl_ext.upper(),
+                            "status": "valid_signature",
+                        }
+                    )
+            else:
+                corrupted_count += 1
+                if len(sample_audio_rows) < 8:
+                    sample_audio_rows.append(
+                        {
+                            "path": rel,
+                            "format": decl_ext.upper(),
+                            "declared_extension": decl_ext.upper(),
+                            "status": "invalid_signature",
+                        }
+                    )
+
+    nested_folders = sorted({posixpath.dirname(p) for p in audio_entries if "/" in p})
+    folder_note = f" across {len(nested_folders)} folder(s)" if nested_folders else ""
+
+    # Audio + Images or Audio + Video -> Multimodal
+    if image_entries or video_entries:
+        modalities: List[str] = [f"{len(audio_entries)} audio file(s)"]
+        supported = ["multimodal", "audio"]
+        if image_entries:
+            modalities.append(f"{len(image_entries)} image file(s)")
+            supported.append("image")
+        if video_entries:
+            modalities.append(f"{len(video_entries)} video file(s)")
+        return DatasetClassificationResult(
+            filename=display_name,
+            file_type=ext,
+            file_size=len(content),
+            detected_type="multimodal",
+            confidence=0.95,
+            is_ambiguous=False,
+            is_mixed=True,
+            classification_reason=(
+                f"Multimodal dataset detected: archive contains {', '.join(modalities)}{folder_note}."
+            ),
+            supported_types=supported,
+            signals={
+                "audio_count": len(audio_entries),
+                "image_count": len(image_entries),
+                "video_count": len(video_entries),
+                "readable_sampled": readable_count,
+                "corrupted_sampled": corrupted_count,
+                "nested_folders": nested_folders[:15],
+                "formats": sorted(formats_seen),
+                "other_files_count": len(other_entries),
+            },
+            sample_preview=sample_audio_rows,
+        )
+
+    # Pure Audio ZIP (including nested folders) without metadata
+    if not metadata_entries:
+        non_audio_ratio = len(other_entries) / max(1, len(audio_entries) + len(other_entries))
+        corrupt_ratio = corrupted_count / max(1, len(sampled_audio))
+        if non_audio_ratio > 0.35 or (readable_count == 0 and len(sampled_audio) > 0):
+            return DatasetClassificationResult(
+                filename=display_name,
+                file_type=ext,
+                file_size=len(content),
+                detected_type="audio",
+                confidence=0.62,
+                is_ambiguous=True,
+                is_mixed=bool(other_entries),
+                classification_reason=(
+                    f"Archive contains {len(audio_entries)} audio file(s) ({corrupted_count} invalid signature(s) in sample) "
+                    f"and {len(other_entries)} non-audio file(s). Please confirm Audio pipeline."
+                ),
+                supported_types=["audio"],
+                signals={
+                    "audio_count": len(audio_entries),
+                    "readable_sampled": readable_count,
+                    "corrupted_sampled": corrupted_count,
+                    "nested_folders": nested_folders[:15],
+                    "formats": sorted(formats_seen),
+                    "other_files_count": len(other_entries),
+                },
+                sample_preview=sample_audio_rows,
+            )
+
+        conf = round(max(0.82, 0.97 - 0.12 * corrupt_ratio - 0.08 * non_audio_ratio), 2)
+        return DatasetClassificationResult(
+            filename=display_name,
+            file_type=ext,
+            file_size=len(content),
+            detected_type="audio",
+            confidence=conf,
+            is_ambiguous=False,
+            is_mixed=False,
+            classification_reason=(
+                f"Audio dataset containing {len(audio_entries)} audio file(s){folder_note} "
+                f"({', '.join(sorted(formats_seen)) or 'detected audio formats'})."
+            ),
+            supported_types=["audio"],
+            signals={
+                "audio_count": len(audio_entries),
+                "readable_sampled": readable_count,
+                "corrupted_sampled": corrupted_count,
+                "nested_folders": nested_folders[:15],
+                "formats": sorted(formats_seen),
+                "other_files_count": len(other_entries),
+            },
+            sample_preview=sample_audio_rows,
+        )
+
+    # Audio + Metadata (CSV/XLSX/JSON/JSONL) -> inspect whether metadata is technical-only or multimodal
+    priority = {"csv": 0, "xlsx": 1, "xls": 2, "json": 3, "jsonl": 4}
+    sorted_meta = sorted(
+        metadata_entries,
+        key=lambda p: (priority.get(Path(p).suffix.lower().lstrip("."), 9), p),
+    )
+    primary_meta = sorted_meta[0]
+    meta_ext = Path(primary_meta).suffix.lower().lstrip(".")
+    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+        meta_bytes = zf.read(primary_meta)
+    cols, rows = _parse_metadata_sample_from_bytes(meta_bytes, meta_ext)
+    col_detect = detect_audio_columns(
+        columns=cols,
+        rows=rows,
+        available_audio_paths=audio_entries,
+    )
+    matched_count = int(col_detect.get("sample_matched_audio", 0))
+    aud_col = col_detect.get("audio_column")
+    txt_col = col_detect.get("transcript_column")
+    lbl_col = col_detect.get("label_column")
+    mm_info = _analyze_audio_metadata_multimodality(cols, rows, aud_col)
+
+    preview_rows = [
+        {k: (None if v is None else str(v)[:140]) for k, v in r.items()}
+        for r in rows[:8]
+    ]
+
+    if aud_col and matched_count > 0:
+        match_ratio = matched_count / max(1, min(len(rows), 200))
+        conf = round(min(0.97, 0.84 + 0.13 * match_ratio), 2)
+        if mm_info["is_multimodal"]:
+            return DatasetClassificationResult(
+                filename=display_name,
+                file_type=ext,
+                file_size=len(content),
+                detected_type="multimodal",
+                confidence=conf,
+                is_ambiguous=False,
+                is_mixed=True,
+                classification_reason=(
+                    f"Multimodal audio dataset detected: {len(audio_entries)} audio file(s){folder_note} paired with "
+                    f"'{primary_meta}' ({matched_count}/{min(len(rows), 200)} sampled rows matched via '{aud_col}') "
+                    f"and {mm_info['summary']}."
+                ),
+                supported_types=["multimodal", "audio"],
+                recommended_audio_column=aud_col,
+                recommended_text_column=txt_col,
+                recommended_label_column=lbl_col,
+                recommended_image_column=mm_info["image_ref_cols"][0] if mm_info["image_ref_cols"] else None,
+                available_columns=cols,
+                signals={
+                    "audio_count": len(audio_entries),
+                    "readable_sampled": readable_count,
+                    "corrupted_sampled": corrupted_count,
+                    "metadata_file": primary_meta,
+                    "metadata_rows_sampled": len(rows),
+                    "sample_matched_audio": matched_count,
+                    "transcript_columns": mm_info["transcript_cols"],
+                    "speaker_columns": mm_info["speaker_cols"],
+                    "technical_columns": mm_info["technical_cols"],
+                    "formats": sorted(formats_seen),
+                    "nested_folders": nested_folders[:15],
+                },
+                sample_preview=preview_rows or sample_audio_rows,
+            )
+
+        tech_note = (
+            f" Technical column(s) ignored for multimodality: {', '.join(mm_info['technical_cols'][:4])}."
+            if mm_info["technical_cols"]
+            else ""
+        )
+        return DatasetClassificationResult(
+            filename=display_name,
+            file_type=ext,
+            file_size=len(content),
+            detected_type="audio",
+            confidence=conf,
+            is_ambiguous=False,
+            is_mixed=False,
+            classification_reason=(
+                f"Audio dataset detected: {len(audio_entries)} audio file(s){folder_note} indexed by "
+                f"'{primary_meta}' ({matched_count}/{min(len(rows), 200)} sampled rows matched via '{aud_col}') "
+                f"with technical references only.{tech_note}"
+            ),
+            supported_types=["audio", "multimodal"],
+            recommended_audio_column=aud_col,
+            available_columns=cols,
+            signals={
+                "audio_count": len(audio_entries),
+                "readable_sampled": readable_count,
+                "corrupted_sampled": corrupted_count,
+                "metadata_file": primary_meta,
+                "metadata_rows_sampled": len(rows),
+                "sample_matched_audio": matched_count,
+                "technical_columns": mm_info["technical_cols"],
+                "formats": sorted(formats_seen),
+                "nested_folders": nested_folders[:15],
+            },
+            sample_preview=preview_rows or sample_audio_rows,
+        )
+
+    if aud_col:
+        return DatasetClassificationResult(
+            filename=display_name,
+            file_type=ext,
+            file_size=len(content),
+            detected_type="ambiguous",
+            confidence=None,
+            is_ambiguous=True,
+            is_mixed=True,
+            classification_reason=(
+                f"Archive contains {len(audio_entries)} audio file(s) and '{primary_meta}', "
+                f"but sampled rows in '{aud_col}' did not directly match audio paths. "
+                "Confirm Multimodal or Audio-only manually."
+            ),
+            supported_types=["multimodal", "audio"],
+            recommended_audio_column=aud_col,
+            recommended_text_column=txt_col,
+            recommended_label_column=lbl_col,
+            available_columns=cols,
+            signals={
+                "audio_count": len(audio_entries),
+                "metadata_file": primary_meta,
+                "metadata_rows_sampled": len(rows),
+                "sample_matched_audio": matched_count,
+                "formats": sorted(formats_seen),
+            },
+            sample_preview=preview_rows or sample_audio_rows,
+        )
+
+    return DatasetClassificationResult(
+        filename=display_name,
+        file_type=ext,
+        file_size=len(content),
+        detected_type="ambiguous",
+        confidence=None,
+        is_ambiguous=True,
+        is_mixed=True,
+        classification_reason=(
+            f"Archive contains both {len(audio_entries)} audio file(s) and metadata '{primary_meta}' without an obvious "
+            "audio reference column. Please select Multimodal or Audio-only manually."
+        ),
+        supported_types=["multimodal", "audio"],
+        recommended_audio_column=cols[0] if cols else None,
+        recommended_text_column=txt_col,
+        recommended_label_column=lbl_col,
+        available_columns=cols,
+        signals={
+            "audio_count": len(audio_entries),
+            "metadata_file": primary_meta,
+            "metadata_rows_sampled": len(rows),
+            "sample_matched_audio": 0,
+            "formats": sorted(formats_seen),
+        },
+        sample_preview=preview_rows or sample_audio_rows,
+    )
+
+
+def _classify_zip_or_bundle(display_name: str, ext: str, content: bytes) -> DatasetClassificationResult:
+    manifest = inspect_zip_manifest(content)
+    image_entries: List[str] = manifest["image_entries"]
+    metadata_entries: List[str] = manifest["metadata_entries"]
+    raw_other_entries: List[str] = manifest["other_entries"]
+
+    audio_entries: List[str] = []
+    video_entries: List[str] = []
+    other_entries: List[str] = []
+    for entry in raw_other_entries:
+        entry_ext = Path(entry).suffix.lower().lstrip(".")
+        if entry_ext in SUPPORTED_AUDIO_EXTENSIONS:
+            audio_entries.append(entry)
+        elif entry_ext in VIDEO_EXTENSIONS:
+            video_entries.append(entry)
+        else:
+            other_entries.append(entry)
+
+    # Peek magic signatures for a small cap of unknown entries when no explicit audio/image/metadata found
+    if not audio_entries and not image_entries and not metadata_entries and other_entries:
+        detected_by_sig: List[str] = []
+        still_other: List[str] = []
+        with zipfile.ZipFile(io.BytesIO(content)) as zf:
+            for idx, entry in enumerate(other_entries):
+                if idx < 10:
+                    try:
+                        with zf.open(entry, "r") as fh:
+                            head = fh.read(64)
+                        if detect_audio_signature(head):
+                            detected_by_sig.append(entry)
+                            continue
+                    except Exception:
+                        pass
+                still_other.append(entry)
+        if detected_by_sig:
+            audio_entries = detected_by_sig
+            other_entries = still_other
+
+    if audio_entries:
+        return _classify_audio_zip(
+            display_name=display_name,
+            ext=ext,
+            content=content,
+            audio_entries=audio_entries,
+            image_entries=image_entries,
+            video_entries=video_entries,
+            metadata_entries=metadata_entries,
+            other_entries=other_entries,
+        )
+
+    if not image_entries and not metadata_entries:
+        raise DatasetValidationError(
+            "Archive contains no supported audio (WAV/MP3/FLAC/OGG/M4A/AAC/WMA/AIFF/OPUS), "
+            "image (JPG/PNG/WebP/BMP/TIFF/GIF), or structured/text dataset files."
+        )
+
+    # Archive with metadata only (no image files) -> classify inner metadata file directly
+    if not image_entries and metadata_entries:
+        if len(metadata_entries) == 1:
+            inner_name = metadata_entries[0]
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                inner_bytes = zf.read(inner_name)
+            inner_res = classify_dataset_bytes(posixpath.basename(inner_name), inner_bytes)
+            inner_res.filename = display_name
+            inner_res.file_size = len(content)
+            inner_res.signals["archive_inner_file"] = inner_name
+            inner_res.classification_reason = (
+                f"Archive contains structured/text file '{inner_name}' without image assets. "
+                + inner_res.classification_reason
+            )
+            return inner_res
+        return DatasetClassificationResult(
+            filename=display_name,
+            file_type=ext,
+            file_size=len(content),
+            detected_type="ambiguous",
+            confidence=None,
+            is_ambiguous=True,
+            is_mixed=True,
+            classification_reason=(
+                f"Archive contains {len(metadata_entries)} structured/text files and no image files. "
+                "Please upload a single dataset or confirm the intended pipeline."
+            ),
+            supported_types=["tabular", "text"],
+            signals={"metadata_entries": metadata_entries[:20], "image_count": 0},
+        )
+
+    # Probe up to 30 image entries inside the archive
+    sampled_images = image_entries[:30]
+    readable_count = 0
+    corrupted_count = 0
+    formats_seen: set[str] = set()
+    sample_image_rows: List[Dict[str, Any]] = []
+    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+        for rel in sampled_images:
+            try:
+                raw_img = zf.read(rel)
+                probe = _probe_image_bytes(raw_img)
+            except Exception as exc:
+                probe = {"readable": False, "error": str(exc)}
+            if probe.get("readable"):
+                readable_count += 1
+                if probe.get("format"):
+                    formats_seen.add(str(probe["format"]))
+                if len(sample_image_rows) < 8:
+                    sample_image_rows.append(
+                        {
+                            "path": rel,
+                            "format": probe.get("format"),
+                            "dimensions": f"{probe.get('width')}x{probe.get('height')}",
+                            "color_mode": probe.get("color_mode"),
+                            "status": "readable",
+                        }
+                    )
+            else:
+                corrupted_count += 1
+                if len(sample_image_rows) < 8:
+                    sample_image_rows.append(
+                        {
+                            "path": rel,
+                            "format": Path(rel).suffix.lstrip(".").upper(),
+                            "dimensions": "N/A",
+                            "color_mode": "N/A",
+                            "status": "corrupted",
+                        }
+                    )
+
+    nested_folders = sorted({posixpath.dirname(p) for p in image_entries if "/" in p})
+
+    # Pure Image dataset (folder/ZIP of images without CSV/JSON metadata)
+    if image_entries and not metadata_entries:
+        non_img_ratio = len(other_entries) / max(1, len(image_entries) + len(other_entries))
+        corrupt_ratio = corrupted_count / max(1, len(sampled_images))
+        if non_img_ratio > 0.35 or (readable_count == 0 and len(sampled_images) > 0):
+            return DatasetClassificationResult(
+                filename=display_name,
+                file_type=ext,
+                file_size=len(content),
+                detected_type="image",
+                confidence=0.64,
+                is_ambiguous=True,
+                is_mixed=bool(other_entries),
+                classification_reason=(
+                    f"Archive contains {len(image_entries)} image file(s) ({corrupted_count} corrupted in sample) "
+                    f"and {len(other_entries)} non-image file(s). Please confirm Image pipeline."
+                ),
+                supported_types=["image"],
+                signals={
+                    "image_count": len(image_entries),
+                    "readable_sampled": readable_count,
+                    "corrupted_sampled": corrupted_count,
+                    "nested_folders": nested_folders[:15],
+                    "formats": sorted(formats_seen),
+                    "other_files_count": len(other_entries),
+                },
+                sample_preview=sample_image_rows,
+            )
+
+        conf = round(max(0.82, 0.97 - 0.12 * corrupt_ratio - 0.08 * non_img_ratio), 2)
+        folder_note = f" across {len(nested_folders)} folder(s)" if nested_folders else ""
+        return DatasetClassificationResult(
+            filename=display_name,
+            file_type=ext,
+            file_size=len(content),
+            detected_type="image",
+            confidence=conf,
+            is_ambiguous=False,
+            is_mixed=False,
+            classification_reason=(
+                f"Image dataset containing {len(image_entries)} image file(s){folder_note} "
+                f"({', '.join(sorted(formats_seen)) or 'detected formats'})."
+            ),
+            supported_types=["image"],
+            signals={
+                "image_count": len(image_entries),
+                "readable_sampled": readable_count,
+                "corrupted_sampled": corrupted_count,
+                "nested_folders": nested_folders[:15],
+                "formats": sorted(formats_seen),
+                "other_files_count": len(other_entries),
+            },
+            sample_preview=sample_image_rows,
+        )
+
+    # Images + Metadata (CSV/XLSX/JSON/JSONL) -> inspect whether metadata pairs with images -> Multimodal
+    priority = {"csv": 0, "xlsx": 1, "xls": 2, "json": 3, "jsonl": 4}
+    sorted_meta = sorted(
+        metadata_entries,
+        key=lambda p: (priority.get(Path(p).suffix.lower().lstrip("."), 9), p),
+    )
+    primary_meta = sorted_meta[0]
+    meta_ext = Path(primary_meta).suffix.lower().lstrip(".")
+    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+        meta_bytes = zf.read(primary_meta)
+    cols, rows = _parse_metadata_sample_from_bytes(meta_bytes, meta_ext)
+    col_detect = detect_multimodal_columns(
+        columns=cols,
+        rows=rows,
+        available_image_paths=image_entries,
+    )
+    matched_count = int(col_detect.get("sample_matched_images", 0))
+    img_col = col_detect.get("image_column")
+    txt_col = col_detect.get("text_column")
+    lbl_col = col_detect.get("label_column")
+
+    preview_rows = [
+        {k: (None if v is None else str(v)[:140]) for k, v in r.items()}
+        for r in rows[:8]
+    ]
+
+    if img_col and (matched_count > 0 or len(rows) > 0):
+        match_ratio = matched_count / max(1, min(len(rows), 200))
+        if matched_count > 0:
+            conf = round(min(0.97, 0.84 + 0.13 * match_ratio), 2)
+            return DatasetClassificationResult(
+                filename=display_name,
+                file_type=ext,
+                file_size=len(content),
+                detected_type="multimodal",
+                confidence=conf,
+                is_ambiguous=False,
+                is_mixed=True,
+                classification_reason=(
+                    f"Multimodal dataset detected: {len(image_entries)} image file(s) paired with "
+                    f"'{primary_meta}' ({len(cols)} column(s), image column '{img_col}', "
+                    f"{matched_count}/{min(len(rows), 200)} sampled rows matched to images)."
+                ),
+                supported_types=["multimodal", "image"],
+                recommended_image_column=img_col,
+                recommended_text_column=txt_col,
+                recommended_label_column=lbl_col,
+                available_columns=cols,
+                signals={
+                    "image_count": len(image_entries),
+                    "metadata_file": primary_meta,
+                    "metadata_rows_sampled": len(rows),
+                    "sample_matched_images": matched_count,
+                    "formats": sorted(formats_seen),
+                    "nested_folders": nested_folders[:15],
+                },
+                sample_preview=preview_rows or sample_image_rows,
+            )
+
+        # Metadata has an image column candidate but 0 sampled matches -> ask user to confirm
+        return DatasetClassificationResult(
+            filename=display_name,
+            file_type=ext,
+            file_size=len(content),
+            detected_type="ambiguous",
+            confidence=None,
+            is_ambiguous=True,
+            is_mixed=True,
+            classification_reason=(
+                f"Archive contains {len(image_entries)} image(s) and '{primary_meta}', "
+                f"but sampled rows in '{img_col}' did not directly match image paths. "
+                "Confirm Multimodal (to flag missing/broken paths) or Image-only."
+            ),
+            supported_types=["multimodal", "image"],
+            recommended_image_column=img_col,
+            recommended_text_column=txt_col,
+            recommended_label_column=lbl_col,
+            available_columns=cols,
+            signals={
+                "image_count": len(image_entries),
+                "metadata_file": primary_meta,
+                "metadata_rows_sampled": len(rows),
+                "sample_matched_images": matched_count,
+                "formats": sorted(formats_seen),
+            },
+            sample_preview=preview_rows or sample_image_rows,
+        )
+
+    return DatasetClassificationResult(
+        filename=display_name,
+        file_type=ext,
+        file_size=len(content),
+        detected_type="ambiguous",
+        confidence=None,
+        is_ambiguous=True,
+        is_mixed=True,
+        classification_reason=(
+            f"Archive contains both {len(image_entries)} image(s) and metadata '{primary_meta}' without an obvious "
+            "image reference column. Please select Multimodal (and pick the image column) or Image-only."
+        ),
+        supported_types=["multimodal", "image"],
+        recommended_image_column=cols[0] if cols else None,
+        recommended_text_column=txt_col,
+        recommended_label_column=lbl_col,
+        available_columns=cols,
+        signals={
+            "image_count": len(image_entries),
+            "metadata_file": primary_meta,
+            "metadata_rows_sampled": len(rows),
+            "sample_matched_images": 0,
+            "formats": sorted(formats_seen),
+        },
+        sample_preview=preview_rows or sample_image_rows,
+    )
+
+
 def classify_dataset_bytes(
     raw_filename: Optional[str],
     content: bytes,
@@ -436,6 +2148,15 @@ def classify_dataset_bytes(
     """Validate and intelligently classify an uploaded dataset from bytes without modifying bytes."""
     total_t0 = time.perf_counter()
     display_name, ext = _validate_unified_bytes(raw_filename, content)
+
+    if ext in SUPPORTED_IMAGE_EXTENSIONS:
+        return _classify_single_image(display_name, ext, content)
+
+    if ext in SUPPORTED_AUDIO_EXTENSIONS:
+        return _classify_single_audio(display_name, ext, content)
+
+    if ext in {"zip", "bundle"}:
+        return _classify_zip_or_bundle(display_name, ext, content)
 
     if ext == "txt":
         # Decode bounded sample (up to 1 MB) for ultra-fast TXT classification without parsing huge corpora inline
@@ -521,6 +2242,27 @@ def classify_dataset_bytes(
             sample_payload = content
         prep = preprocess_text_bytes(raw_bytes=sample_payload, file_type=ext)
         sample_dicts = [rec.raw_record for rec in prep.records[:200] if rec.raw_record]
+        audio_url_cls = _classify_url_audio_dataset(
+            display_name=display_name,
+            ext=ext,
+            file_size=len(content),
+            columns=prep.available_columns,
+            rows=sample_dicts,
+            fallback_supported=["text"],
+        )
+        if audio_url_cls is not None:
+            return audio_url_cls
+        url_cls = _classify_url_image_dataset(
+            display_name=display_name,
+            ext=ext,
+            file_size=len(content),
+            columns=prep.available_columns,
+            rows=sample_dicts,
+            fallback_supported=["text"],
+        )
+        if url_cls is not None:
+            return url_cls
+
         col_profiles = [
             _profile_column_values(col, [d.get(col) for d in sample_dicts])
             for col in prep.available_columns
@@ -617,6 +2359,26 @@ def classify_dataset_bytes(
 
         cols = [str(c) for c in df.columns]
         rows = df.where(pd.notna(df), None).to_dict(orient="records")
+        audio_url_cls = _classify_url_audio_dataset(
+            display_name=display_name,
+            ext=ext,
+            file_size=len(content),
+            columns=cols,
+            rows=rows,
+            fallback_supported=["tabular"],
+        )
+        if audio_url_cls is not None:
+            return audio_url_cls
+        url_cls = _classify_url_image_dataset(
+            display_name=display_name,
+            ext=ext,
+            file_size=len(content),
+            columns=cols,
+            rows=rows,
+            fallback_supported=["tabular"],
+        )
+        if url_cls is not None:
+            return url_cls
         verdict = _classify_dataframe_columns(cols, rows, file_type=ext)
         return DatasetClassificationResult(
             filename=display_name,
@@ -649,6 +2411,40 @@ def classify_dataset_bytes(
         reader = csv.DictReader(io.StringIO(decoded, newline=""))
         cols = [c for c in (reader.fieldnames or []) if c]
         rows = [row for _, row in zip(range(200), reader)]
+
+    audio_url_cls = _classify_url_audio_dataset(
+        display_name=display_name,
+        ext="csv",
+        file_size=len(content),
+        columns=cols,
+        rows=rows,
+        fallback_supported=["tabular", "text"],
+    )
+    if audio_url_cls is not None:
+        logger.info(
+            "classify_dataset_bytes Audio URL dataset: filename=%s ext=csv detected_type=%s col=%s",
+            display_name,
+            audio_url_cls.detected_type,
+            audio_url_cls.recommended_audio_column,
+        )
+        return audio_url_cls
+
+    url_cls = _classify_url_image_dataset(
+        display_name=display_name,
+        ext="csv",
+        file_size=len(content),
+        columns=cols,
+        rows=rows,
+        fallback_supported=["tabular", "text"],
+    )
+    if url_cls is not None:
+        logger.info(
+            "classify_dataset_bytes URL dataset: filename=%s ext=csv detected_type=%s col=%s",
+            display_name,
+            url_cls.detected_type,
+            url_cls.recommended_image_column,
+        )
+        return url_cls
 
     verdict = _classify_dataframe_columns(cols, rows, file_type="csv")
     logger.info(

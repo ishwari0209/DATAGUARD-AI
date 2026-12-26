@@ -21,7 +21,23 @@ import { formatBytes } from '../utils/formatters';
 
 const MAX_FILE_SIZE_MB = 25;
 const MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
-const ACCEPTED_EXTENSIONS = ['csv', 'xlsx', 'xls', 'txt', 'json', 'jsonl'];
+const ACCEPTED_EXTENSIONS = [
+  'csv',
+  'xlsx',
+  'xls',
+  'txt',
+  'json',
+  'jsonl',
+  'zip',
+  'jpg',
+  'jpeg',
+  'png',
+  'webp',
+  'bmp',
+  'tiff',
+  'tif',
+  'gif',
+];
 
 export default function DatasetUploadPage() {
   const fileInputRef = useRef(null);
@@ -29,40 +45,43 @@ export default function DatasetUploadPage() {
   const toast = useToast();
 
   const [dragActive, setDragActive] = useState(false);
-  const [selectedFile, setSelectedFile] = useState(null);
+  const [selectedFiles, setSelectedFiles] = useState([]);
   const [datasetName, setDatasetName] = useState('');
   const [validationError, setValidationError] = useState('');
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState(0);
 
-  const validateClientFile = (file) => {
-    if (!file) return 'Please select a file to upload.';
-    const ext = file.name.split('.').pop()?.toLowerCase() || '';
-    if (!ACCEPTED_EXTENSIONS.includes(ext)) {
-      return 'Unsupported file format. Accepted formats: CSV, XLSX, XLS, TXT, JSON, JSONL.';
-    }
-    if (file.size === 0) {
-      return 'The selected file is empty (0 bytes).';
-    }
-    if (file.size > MAX_FILE_SIZE_BYTES) {
-      return `File exceeds the maximum allowed size of ${MAX_FILE_SIZE_MB} MB.`;
+  const validateClientFiles = (fileList) => {
+    if (!fileList || fileList.length === 0) return 'Please select at least one file to upload.';
+    for (const file of fileList) {
+      const ext = file.name.split('.').pop()?.toLowerCase() || '';
+      if (!ACCEPTED_EXTENSIONS.includes(ext)) {
+        return `Unsupported format '.${ext}'. Accepted: CSV, XLSX, XLS, TXT, JSON, JSONL, ZIP, JPG, PNG, WebP, BMP, TIFF, GIF.`;
+      }
+      if (file.size === 0) {
+        return `File "${file.name}" is empty (0 bytes).`;
+      }
+      if (file.size > MAX_FILE_SIZE_BYTES) {
+        return `File "${file.name}" exceeds the maximum allowed size of ${MAX_FILE_SIZE_MB} MB.`;
+      }
     }
     return '';
   };
 
-  const handleFileSelection = (file) => {
+  const handleFileSelection = (fileList) => {
+    const arr = Array.from(fileList || []);
     setValidationError('');
     setProgress(0);
-    const err = validateClientFile(file);
+    const err = validateClientFiles(arr);
     if (err) {
-      setSelectedFile(null);
+      setSelectedFiles([]);
       setValidationError(err);
       toast.error(err, 'Validation Failed');
       return;
     }
-    setSelectedFile(file);
+    setSelectedFiles(arr);
     if (!datasetName) {
-      setDatasetName(file.name);
+      setDatasetName(arr.length === 1 ? arr[0].name : `${arr[0].name.split('.')[0]}_dataset`);
     }
   };
 
@@ -71,20 +90,19 @@ export default function DatasetUploadPage() {
     e.stopPropagation();
     setDragActive(false);
     if (uploading) return;
-    const droppedFile = e.dataTransfer?.files?.[0];
-    if (droppedFile) {
-      handleFileSelection(droppedFile);
+    if (e.dataTransfer?.files?.length) {
+      handleFileSelection(e.dataTransfer.files);
     }
   };
 
   const handleUpload = async () => {
-    if (!selectedFile || uploading) return;
+    if (selectedFiles.length === 0 || uploading) return;
     setUploading(true);
     setValidationError('');
     setProgress(5);
 
     try {
-      const classification = await uploadUnifiedDataset(selectedFile, {
+      const classification = await uploadUnifiedDataset(selectedFiles, {
         datasetName,
         onUploadProgress: (pct) => setProgress(Math.max(5, pct)),
       });
@@ -118,7 +136,7 @@ export default function DatasetUploadPage() {
   };
 
   const resetUpload = () => {
-    setSelectedFile(null);
+    setSelectedFiles([]);
     setDatasetName('');
     setValidationError('');
     setProgress(0);
@@ -126,6 +144,8 @@ export default function DatasetUploadPage() {
       fileInputRef.current.value = '';
     }
   };
+
+  const totalSelectedBytes = selectedFiles.reduce((acc, f) => acc + (f.size || 0), 0);
 
   return (
     <DashboardLayout>
@@ -144,7 +164,7 @@ export default function DatasetUploadPage() {
                 Upload Dataset
               </h1>
               <p className="mt-1 text-sm text-ink-muted">
-                One unified upload flow. DataGuard AI inspects structure, columns, and content to automatically select Tabular or Text quality agents.
+                One unified upload flow. DataGuard AI inspects structure, files, images, and metadata to route Tabular, Text, Image, or Multimodal quality agents.
               </p>
             </div>
             <span className="inline-flex items-center gap-1.5 self-start rounded-full bg-[#EAF6FF] px-3 py-1 text-xs font-semibold text-sky-700">
@@ -193,11 +213,11 @@ export default function DatasetUploadPage() {
             <input
               ref={fileInputRef}
               type="file"
-              accept=".csv,.xlsx,.xls,.txt,.json,.jsonl"
+              multiple
+              accept=".csv,.xlsx,.xls,.txt,.json,.jsonl,.zip,.jpg,.jpeg,.png,.webp,.bmp,.tiff,.tif,.gif"
               disabled={uploading}
               onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleFileSelection(f);
+                if (e.target.files?.length) handleFileSelection(e.target.files);
               }}
               className="hidden"
             />
@@ -207,10 +227,10 @@ export default function DatasetUploadPage() {
             </div>
 
             <h2 className="mt-4 text-lg font-semibold text-[#101828]">
-              Drag and drop any Tabular or Text dataset here
+              Drag and drop Tabular, Text, Image, Audio or Multimodal datasets here
             </h2>
             <p className="mt-1 text-xs text-ink-muted sm:text-sm">
-              We inspect column types, numeric density, text lengths, and JSON structure to route your data accurately.
+              Upload single files, multiple images, images + CSV metadata, or a ZIP archive with nested folders.
             </p>
 
             <MotionButton
@@ -231,7 +251,14 @@ export default function DatasetUploadPage() {
                 Text: <strong className="text-[#101828]">TXT, CSV, JSON, JSONL</strong>
               </span>
               <span className="rounded-full border border-sky-200/80 bg-white px-3.5 py-1">
-                Maximum size: <strong className="text-[#101828]">{MAX_FILE_SIZE_MB} MB</strong>
+                Image / Multimodal: <strong className="text-[#101828]">ZIP, JPG, PNG, WebP, BMP, TIFF, GIF</strong>
+              </span>
+              <span className="rounded-full border border-sky-200/80 bg-white px-3.5 py-1">
+                Audio: <strong className="text-[#101828]">MP3, WAV, FLAC, OGG</strong>
+              </span> 
+             
+              <span className="rounded-full border border-sky-200/80 bg-white px-3.5 py-1">
+                Max per file: <strong className="text-[#101828]">{MAX_FILE_SIZE_MB} MB</strong>
               </span>
             </div>
           </div>
@@ -258,7 +285,7 @@ export default function DatasetUploadPage() {
           </AnimatePresence>
 
           <AnimatePresence>
-            {selectedFile && (
+            {selectedFiles.length > 0 && (
               <motion.div
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -272,10 +299,10 @@ export default function DatasetUploadPage() {
                     </div>
                     <div className="min-w-0">
                       <p className="truncate text-sm font-semibold text-[#101828]">
-                        {datasetName || selectedFile.name}
+                        {datasetName || selectedFiles[0].name}
                       </p>
                       <p className="text-xs text-ink-subtle">
-                        {formatBytes(selectedFile.size)} &bull; Ready for AI Dataset Type Detection
+                        {selectedFiles.length} file(s) &bull; {formatBytes(totalSelectedBytes)} &bull; Ready for AI Dataset Type Detection
                       </p>
                     </div>
                   </div>

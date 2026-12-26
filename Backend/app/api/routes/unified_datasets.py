@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import io
 import logging
+from pathlib import Path
 import time
-from typing import List, Literal, Optional
+from typing import List, Literal, Optional, Tuple
+import zipfile
 
 from fastapi import (
     APIRouter,
@@ -26,7 +29,17 @@ from app.core.config import get_settings
 from app.core.security import get_current_user
 from app.database.connection import get_db
 from app.models.analysis import AnalysisRun, CorrectionSuggestion, DataQualityScore
+from app.models.audio_dataset import (
+    AudioAnalysisRun,
+    AudioCorrectionSuggestion,
+    AudioDataset,
+)
 from app.models.dataset import Dataset
+from app.models.image_dataset import (
+    ImageAnalysisRun,
+    ImageCorrectionSuggestion,
+    ImageDataset,
+)
 from app.models.text_dataset import (
     DatasetClassification,
     TextAnalysisRun,
@@ -48,13 +61,23 @@ from app.services.classification_service import (
     make_classification_session_factory,
 )
 from app.services.dataset_classifier import (
+    AUDIO_PIPELINE_AGENTS,
+    AUDIO_SUPPORTED_EXTENSIONS,
+    IMAGE_PIPELINE_AGENTS,
+    IMAGE_SUPPORTED_EXTENSIONS,
+    MULTIMODAL_PIPELINE_AGENTS,
+    MULTIMODAL_SUPPORTED_EXTENSIONS,
     TABULAR_PIPELINE_AGENTS,
     TABULAR_SUPPORTED_EXTENSIONS,
     TEXT_PIPELINE_AGENTS,
     TEXT_SUPPORTED_EXTENSIONS,
     validate_unified_upload_only,
 )
+from app.services.audio_analysis_service import persist_audio_records
+from app.services.audio_preprocessing import ingest_audio_bundle
 from app.services.file_service import (
+    delete_audio_bundle,
+    delete_image_bundle,
     delete_pending_raw_bytes,
     delete_stored_file,
     delete_text_file,
@@ -63,9 +86,11 @@ from app.services.file_service import (
     save_text_file,
     save_validated_file,
 )
+from app.services.image_analysis_service import persist_image_records
+from app.services.image_preprocessing import ingest_image_bundle, inspect_zip_manifest
 from app.services.profiling_service import validate_and_profile_bytes
 from app.services.text_preprocessing import preprocess_text_bytes
-from app.utils.validators import sanitize_display_filename
+from app.utils.validators import DatasetValidationError, sanitize_display_filename
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Unified Datasets & Classification"])
@@ -90,12 +115,17 @@ def _to_classification_response(
         supported_types=list(record.supported_types or []),
         recommended_text_column=record.recommended_text_column,
         recommended_label_column=record.recommended_label_column,
+        recommended_image_column=getattr(record, "recommended_image_column", None),
+        recommended_audio_column=getattr(record, "recommended_audio_column", None),
         available_columns=list(record.available_columns or []),
         signals=dict(record.signals or {}),
         sample_preview=list(record.sample_preview or []),
         candidate_pipelines={
             "tabular": TABULAR_PIPELINE_AGENTS,
             "text": TEXT_PIPELINE_AGENTS,
+            "image": IMAGE_PIPELINE_AGENTS,
+            "audio": AUDIO_PIPELINE_AGENTS,
+            "multimodal": MULTIMODAL_PIPELINE_AGENTS,
         },
         error_message=record.error_message,
         started_at=record.started_at,
@@ -127,6 +157,27 @@ def _get_owned_classification(
     return record
 
 
+async def _read_upload_bounded(upload: UploadFile, max_bytes: int, max_mb: int) -> bytes:
+    chunks = []
+    total_read = 0
+    chunk_size = 1024 * 1024
+    try:
+        while True:
+            chunk = await upload.read(chunk_size)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if total_read > max_bytes:
+                raise HTTPException(
+                    status_code=getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413),
+                    detail=f"File exceeds maximum allowed size of {max_mb} MB.",
+                )
+            chunks.append(chunk)
+    finally:
+        await upload.close()
+    return b"".join(chunks)
+
+
 @router.post(
     "/datasets/unified/upload",
     response_model=UnifiedUploadClassificationResponse,
@@ -134,46 +185,79 @@ def _get_owned_classification(
 )
 async def unified_upload_and_classify(
     background_tasks: BackgroundTasks,
-    file: UploadFile = File(...),
+    file: Optional[UploadFile] = File(default=None),
+    files: Optional[List[UploadFile]] = File(default=None),
     dataset_name: Optional[str] = Form(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Persist uploaded dataset immediately and dispatch classification as a non-blocking BackgroundTask."""
+    """Persist uploaded dataset (single file, ZIP, or multiple files) immediately and classify asynchronously."""
     upload_t0 = time.perf_counter()
     user_id = current_user.id
 
     settings = get_settings()
     max_bytes = settings.max_upload_size_bytes
-    chunks = []
-    total_read = 0
-    chunk_size = 1024 * 1024
-    try:
-        while True:
-            chunk = await file.read(chunk_size)
-            if not chunk:
-                break
-            total_read += len(chunk)
-            if total_read > max_bytes:
+
+    upload_list: List[UploadFile] = []
+    if file is not None:
+        upload_list.append(file)
+    if files:
+        upload_list.extend(files)
+    if not upload_list:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please provide at least one file to upload.",
+        )
+
+    if len(upload_list) == 1:
+        single_upload = upload_list[0]
+        content = await _read_upload_bounded(single_upload, max_bytes, settings.MAX_UPLOAD_SIZE_MB)
+        raw_name = single_upload.filename or "untitled"
+        display_filename = raw_name
+        if dataset_name and dataset_name.strip():
+            custom = sanitize_display_filename(dataset_name.strip())
+            orig_ext = raw_name.rsplit(".", 1)[-1].lower() if "." in raw_name else ""
+            if orig_ext and not custom.lower().endswith(f".{orig_ext}"):
+                display_filename = f"{custom}.{orig_ext}"
+            else:
+                display_filename = custom
+        mime_type = (single_upload.content_type or "application/octet-stream").split(";")[0].strip()[:128]
+    else:
+        # Package multiple uploaded files into a lossless staging bundle ZIP preserving original names & bytes
+        total_bytes = 0
+        file_entries: List[Tuple[str, bytes]] = []
+        seen_names: set[str] = set()
+        for up in upload_list:
+            up_bytes = await _read_upload_bounded(up, max_bytes, settings.MAX_UPLOAD_SIZE_MB)
+            total_bytes += len(up_bytes)
+            if total_bytes > max_bytes * 4:
                 raise HTTPException(
                     status_code=getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413),
-                    detail=f"File exceeds maximum allowed size of {settings.MAX_UPLOAD_SIZE_MB} MB.",
+                    detail=f"Combined multi-file upload exceeds {settings.MAX_UPLOAD_SIZE_MB * 4} MB limit.",
                 )
-            chunks.append(chunk)
-    finally:
-        await file.close()
+            cname = sanitize_display_filename(up.filename or f"file_{len(file_entries) + 1}")
+            if cname in seen_names:
+                stem = Path(cname).stem
+                suf = Path(cname).suffix
+                cname = f"{stem}_{len(file_entries) + 1}{suf}"
+            seen_names.add(cname)
+            file_entries.append((cname, up_bytes))
 
-    content = b"".join(chunks)
-
-    raw_name = file.filename or "untitled"
-    display_filename = raw_name
-    if dataset_name and dataset_name.strip():
-        custom = sanitize_display_filename(dataset_name.strip())
-        orig_ext = raw_name.rsplit(".", 1)[-1].lower() if "." in raw_name else ""
-        if orig_ext and not custom.lower().endswith(f".{orig_ext}"):
-            display_filename = f"{custom}.{orig_ext}"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+            for cname, up_bytes in file_entries:
+                zf.writestr(cname, up_bytes)
+        content = buf.getvalue()
+        base_label = (
+            sanitize_display_filename(dataset_name.strip())
+            if dataset_name and dataset_name.strip()
+            else f"{Path(file_entries[0][0]).stem}_bundle"
+        )
+        if not base_label.lower().endswith(".bundle"):
+            display_filename = f"{base_label}.bundle"
         else:
-            display_filename = custom
+            display_filename = base_label
+        mime_type = "application/zip"
 
     # Fast validation (<2ms) independent of heavy dataset parsing & classification
     clean_name, ext, supported_types = validate_unified_upload_only(
@@ -181,7 +265,6 @@ async def unified_upload_and_classify(
         content=content,
     )
     content_sha256 = hashlib.sha256(content).hexdigest()
-    mime_type = (file.content_type or "application/octet-stream").split(";")[0].strip()[:128]
     session_factory = make_classification_session_factory(db)
 
     # Duplicate upload / retry protection: reuse active or previously saved unconfirmed upload
@@ -375,6 +458,205 @@ def confirm_dataset_classification(
     confirmed = payload.confirmed_type
     settings = get_settings()
 
+    if confirmed == "audio" or (
+        confirmed == "multimodal"
+        and (
+            getattr(record, "recommended_audio_column", None)
+            or payload.selected_audio_column
+            or (record.signals or {}).get("audio_count", 0) > 0
+        )
+    ):
+        if file_type not in AUDIO_SUPPORTED_EXTENSIONS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Format '.{file_type}' cannot be processed by the Audio pipeline.",
+            )
+        if file_type == "bundle":
+            files_payload: List[Tuple[str, bytes]] = []
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                for info in zf.infolist():
+                    if not info.is_dir():
+                        files_payload.append((info.filename, zf.read(info.filename)))
+            disp_name = final_name[:-7] if final_name.lower().endswith(".bundle") else final_name
+        else:
+            files_payload = [(final_name, content)]
+            disp_name = final_name
+
+        req_aud_col = payload.selected_audio_column or getattr(record, "recommended_audio_column", None)
+        req_txt_col = (
+            payload.selected_text_column
+            if payload.selected_text_column is not None
+            else record.recommended_text_column
+        )
+        req_lbl_col = (
+            payload.selected_label_column
+            if payload.selected_label_column is not None
+            else record.recommended_label_column
+        )
+
+        preprocessed_aud = ingest_audio_bundle(
+            files_payload=files_payload,
+            dataset_mode=confirmed,
+            selected_audio_column=req_aud_col,
+            selected_transcript_column=req_txt_col,
+            selected_label_column=req_lbl_col,
+        )
+        aud_ds = AudioDataset(
+            user_id=current_user.id,
+            filename=disp_name[:255],
+            stored_bundle_id=preprocessed_aud.bundle_id,
+            source_type=preprocessed_aud.source_type,
+            dataset_mode=confirmed,
+            file_type="zip" if file_type == "bundle" else file_type,
+            file_size=len(content),
+            total_audio_files=sum(1 for r in preprocessed_aud.records if r.audio_exists),
+            total_records=len(preprocessed_aud.records),
+            corrupted_audio_files=preprocessed_aud.audio_stats.get("corrupted_audio_files", 0),
+            missing_audio_files=preprocessed_aud.audio_stats.get("missing_audio_files", 0),
+            available_columns=preprocessed_aud.available_columns,
+            selected_audio_column=preprocessed_aud.selected_audio_column,
+            selected_transcript_column=preprocessed_aud.selected_transcript_column,
+            selected_speaker_column=preprocessed_aud.selected_speaker_column,
+            selected_label_column=preprocessed_aud.selected_label_column,
+            metadata_filename=preprocessed_aud.metadata_filename,
+            metadata_file_type=preprocessed_aud.metadata_file_type,
+            audio_stats=preprocessed_aud.audio_stats,
+        )
+        stored_pending_file = record.stored_raw_filename
+        try:
+            db.add(aud_ds)
+            db.flush()
+            persist_audio_records(db, aud_ds.id, preprocessed_aud.records)
+            db.delete(record)
+            db.commit()
+            db.refresh(aud_ds)
+        except Exception as exc:
+            db.rollback()
+            delete_audio_bundle(preprocessed_aud.bundle_id)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to save audio dataset metadata.",
+            ) from exc
+
+        delete_pending_raw_bytes(stored_pending_file)
+        return UnifiedConfirmResponse(
+            confirmed_type=confirmed,
+            dataset_id=aud_ds.id,
+            filename=aud_ds.filename,
+            preview_path=f"/audio-datasets/{aud_ds.id}",
+            analysis_launch_path=f"/audio-datasets/{aud_ds.id}",
+            selected_agents=(
+                MULTIMODAL_PIPELINE_AGENTS if confirmed == "multimodal" else AUDIO_PIPELINE_AGENTS
+            ),
+        )
+
+    if confirmed in {"image", "multimodal"}:
+        if file_type not in IMAGE_SUPPORTED_EXTENSIONS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Format '.{file_type}' cannot be processed by the Image/Multimodal pipeline.",
+            )
+        if file_type in {"csv", "xlsx", "xls", "json", "jsonl"}:
+            allowed_types = set(record.supported_types or [])
+            if confirmed not in allowed_types and not (payload.selected_image_column or getattr(record, "recommended_image_column", None)):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Uploaded tabular/text file does not contain a detected image URL column.",
+                )
+        elif confirmed == "multimodal" and file_type not in MULTIMODAL_SUPPORTED_EXTENSIONS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Multimodal datasets require a ZIP, multi-file bundle, or structured table with image paths/URLs.",
+            )
+
+        if file_type == "bundle":
+            files_payload: List[Tuple[str, bytes]] = []
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                for info in zf.infolist():
+                    if not info.is_dir():
+                        files_payload.append((info.filename, zf.read(info.filename)))
+            disp_name = final_name[:-7] if final_name.lower().endswith(".bundle") else final_name
+        else:
+            files_payload = [(final_name, content)]
+            disp_name = final_name
+
+        req_img_col = payload.selected_image_column or getattr(record, "recommended_image_column", None)
+        req_txt_col = (
+            payload.selected_text_column
+            if payload.selected_text_column is not None
+            else record.recommended_text_column
+        )
+        req_lbl_col = (
+            payload.selected_label_column
+            if payload.selected_label_column is not None
+            else record.recommended_label_column
+        )
+
+        preprocessed = ingest_image_bundle(
+            files_payload=files_payload,
+            dataset_mode=confirmed,
+            selected_image_column=req_img_col,
+            selected_text_column=req_txt_col,
+            selected_label_column=req_lbl_col,
+        )
+        img_ds = ImageDataset(
+            user_id=current_user.id,
+            filename=disp_name[:255],
+            stored_bundle_id=preprocessed.bundle_id,
+            source_type=preprocessed.source_type,
+            dataset_mode=confirmed,
+            file_type="zip" if file_type == "bundle" else file_type,
+            file_size=len(content),
+            total_images=sum(1 for r in preprocessed.records if r.image_exists),
+            total_records=len(preprocessed.records),
+            corrupted_images=preprocessed.image_stats.get("corrupted_images", 0),
+            missing_images=preprocessed.image_stats.get("missing_images", 0),
+            available_columns=preprocessed.available_columns,
+            selected_image_column=preprocessed.selected_image_column,
+            selected_text_column=preprocessed.selected_text_column,
+            selected_label_column=preprocessed.selected_label_column,
+            metadata_filename=preprocessed.metadata_filename,
+            metadata_file_type=preprocessed.metadata_file_type,
+            image_stats=preprocessed.image_stats,
+        )
+        stored_pending_file = record.stored_raw_filename
+        try:
+            db.add(img_ds)
+            db.flush()
+            persist_image_records(db, img_ds.id, preprocessed.records)
+            db.delete(record)
+            db.commit()
+            db.refresh(img_ds)
+        except Exception as exc:
+            db.rollback()
+            delete_image_bundle(preprocessed.bundle_id)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to save image dataset metadata.",
+            ) from exc
+
+        delete_pending_raw_bytes(stored_pending_file)
+        return UnifiedConfirmResponse(
+            confirmed_type=confirmed,
+            dataset_id=img_ds.id,
+            filename=img_ds.filename,
+            preview_path=f"/image-datasets/{img_ds.id}",
+            analysis_launch_path=f"/image-datasets/{img_ds.id}",
+            selected_agents=(
+                MULTIMODAL_PIPELINE_AGENTS if confirmed == "multimodal" else IMAGE_PIPELINE_AGENTS
+            ),
+        )
+
+    # Support single-metadata-file ZIP confirmation into Tabular or Text cleanly
+    if file_type in {"zip", "bundle"} and confirmed in {"tabular", "text"}:
+        manifest = inspect_zip_manifest(content)
+        if len(manifest["metadata_entries"]) == 1 and not manifest["image_entries"]:
+            inner_name = manifest["metadata_entries"][0]
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                content = zf.read(inner_name)
+            file_type = Path(inner_name).suffix.lower().lstrip(".")
+            final_name = Path(inner_name).name
+
     if confirmed == "tabular":
         if file_type not in TABULAR_SUPPORTED_EXTENSIONS:
             raise HTTPException(
@@ -494,7 +776,7 @@ def confirm_dataset_classification(
 
 @router.get("/datasets/unified", response_model=UnifiedDatasetListResponse)
 def list_unified_datasets(
-    type_filter: Literal["all", "tabular", "text"] = Query(default="all"),
+    type_filter: Literal["all", "tabular", "text", "image", "audio", "multimodal"] = Query(default="all"),
     search: Optional[str] = Query(default=None, max_length=120),
     date_filter: Literal["all", "today", "7d", "30d"] = Query(default="all"),
     sort_by: Literal["created_at", "filename", "file_size", "record_count"] = Query(
@@ -504,7 +786,7 @@ def list_unified_datasets(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Unified listing across both Tabular (datasets) and Text (text_datasets) models."""
+    """Unified listing across Tabular, Text, Image, and Multimodal dataset models."""
     now = datetime.now(timezone.utc)
     cutoff: Optional[datetime] = None
     if date_filter == "today":
@@ -516,6 +798,8 @@ def list_unified_datasets(
 
     tab_all = db.query(Dataset).filter(Dataset.user_id == current_user.id).all()
     text_all = db.query(TextDataset).filter(TextDataset.user_id == current_user.id).all()
+    img_all = db.query(ImageDataset).filter(ImageDataset.user_id == current_user.id).all()
+    aud_all = db.query(AudioDataset).filter(AudioDataset.user_id == current_user.id).all()
 
     tab_runs = (
         db.query(AnalysisRun)
@@ -539,6 +823,28 @@ def list_unified_datasets(
         if r.text_dataset_id not in latest_text_run:
             latest_text_run[r.text_dataset_id] = r
 
+    img_runs = (
+        db.query(ImageAnalysisRun)
+        .filter(ImageAnalysisRun.user_id == current_user.id)
+        .order_by(desc(ImageAnalysisRun.created_at), desc(ImageAnalysisRun.id))
+        .all()
+    )
+    latest_img_run = {}
+    for r in img_runs:
+        if r.image_dataset_id not in latest_img_run:
+            latest_img_run[r.image_dataset_id] = r
+
+    aud_runs = (
+        db.query(AudioAnalysisRun)
+        .filter(AudioAnalysisRun.user_id == current_user.id)
+        .order_by(desc(AudioAnalysisRun.created_at), desc(AudioAnalysisRun.id))
+        .all()
+    )
+    latest_aud_run = {}
+    for r in aud_runs:
+        if r.audio_dataset_id not in latest_aud_run:
+            latest_aud_run[r.audio_dataset_id] = r
+
     tab_corrections_approved = (
         db.query(CorrectionSuggestion)
         .join(AnalysisRun, CorrectionSuggestion.analysis_run_id == AnalysisRun.id)
@@ -557,7 +863,27 @@ def list_unified_datasets(
         )
         .count()
     )
-    corrections_approved = tab_corrections_approved + text_corrections_approved
+    img_corrections_approved = (
+        db.query(ImageCorrectionSuggestion)
+        .join(ImageAnalysisRun, ImageCorrectionSuggestion.image_analysis_run_id == ImageAnalysisRun.id)
+        .filter(
+            ImageAnalysisRun.user_id == current_user.id,
+            ImageCorrectionSuggestion.status.in_(["approved", "applied"]),
+        )
+        .count()
+    )
+    aud_corrections_approved = (
+        db.query(AudioCorrectionSuggestion)
+        .join(AudioAnalysisRun, AudioCorrectionSuggestion.audio_analysis_run_id == AudioAnalysisRun.id)
+        .filter(
+            AudioAnalysisRun.user_id == current_user.id,
+            AudioCorrectionSuggestion.status.in_(["approved", "applied"]),
+        )
+        .count()
+    )
+    corrections_approved = (
+        tab_corrections_approved + text_corrections_approved + img_corrections_approved + aud_corrections_approved
+    )
 
     items: List[UnifiedDatasetItem] = []
 
@@ -649,6 +975,108 @@ def list_unified_datasets(
                 )
             )
 
+    if type_filter in {"all", "image", "multimodal"}:
+        for ids in img_all:
+            dmode = "multimodal" if ids.dataset_mode == "multimodal" else "image"
+            if type_filter != "all" and dmode != type_filter:
+                continue
+            run = latest_img_run.get(ids.id)
+            run_status = run.status if run else "not_analyzed"
+            if run and run.status == "completed":
+                q_eval = (run.summary_report or {}).get("quality_evaluation") or {}
+                active_eval = q_eval.get("after") or q_eval.get("before") or {}
+                run_score = active_eval.get("overall_score")
+                quality_summary = {
+                    "quality_score": run_score,
+                    "total_issues": run.total_issues,
+                    "label": (
+                        f"Score {run_score}/100 • {run.total_issues} issues"
+                        if run_score is not None
+                        else f"{run.total_issues} issues detected"
+                    ),
+                }
+            elif run:
+                quality_summary = {"label": f"Analysis {run.status}"}
+            else:
+                quality_summary = {
+                    "label": f"{ids.total_images} image(s) • Awaiting analysis"
+                }
+
+            items.append(
+                UnifiedDatasetItem(
+                    uid=f"{dmode}-{ids.id}",
+                    id=ids.id,
+                    dataset_type=dmode,  # type: ignore[arg-type]
+                    filename=ids.filename,
+                    file_type=ids.file_type,
+                    file_size=ids.file_size,
+                    record_count=ids.total_records,
+                    column_count=len(ids.available_columns or []),
+                    selected_text_column=ids.selected_text_column,
+                    selected_label_column=ids.selected_label_column,
+                    selected_image_column=ids.selected_image_column,
+                    analysis_status=run_status,
+                    latest_run_id=run.id if run else None,
+                    quality_summary=quality_summary,
+                    preview_path=f"/image-datasets/{ids.id}",
+                    analysis_path=(
+                        f"/image-analysis/{run.id}" if run else f"/image-datasets/{ids.id}"
+                    ),
+                    created_at=ids.created_at,
+                )
+            )
+
+    if type_filter in {"all", "audio", "multimodal"}:
+        for ads in aud_all:
+            dmode = "multimodal" if ads.dataset_mode == "multimodal" else "audio"
+            if type_filter != "all" and dmode != type_filter:
+                continue
+            run = latest_aud_run.get(ads.id)
+            run_status = run.status if run else "not_analyzed"
+            if run and run.status == "completed":
+                q_eval = (run.summary_report or {}).get("quality_evaluation") or {}
+                active_eval = q_eval.get("after") or q_eval.get("before") or {}
+                run_score = active_eval.get("overall_score")
+                quality_summary = {
+                    "quality_score": run_score,
+                    "total_issues": run.total_issues,
+                    "label": (
+                        f"Score {run_score}/100 • {run.total_issues} issues"
+                        if run_score is not None
+                        else f"{run.total_issues} issues detected"
+                    ),
+                }
+            elif run:
+                quality_summary = {"label": f"Analysis {run.status}"}
+            else:
+                quality_summary = {
+                    "label": f"{ads.total_audio_files} audio file(s) • Awaiting analysis"
+                }
+
+            items.append(
+                UnifiedDatasetItem(
+                    uid=f"{dmode}-audio-{ads.id}",
+                    id=ads.id,
+                    dataset_type=dmode,  # type: ignore[arg-type]
+                    filename=ads.filename,
+                    file_type=ads.file_type,
+                    file_size=ads.file_size,
+                    record_count=ads.total_records,
+                    column_count=len(ads.available_columns or []),
+                    selected_text_column=ads.selected_transcript_column,
+                    selected_label_column=ads.selected_label_column,
+                    selected_audio_column=ads.selected_audio_column,
+                    analysis_status=run_status,
+                    latest_run_id=run.id if run else None,
+                    quality_summary=quality_summary,
+                    preview_path=f"/audio-datasets/{ads.id}",
+                    analysis_path=(
+                        f"/audio-analysis/{run.id}" if run else f"/audio-datasets/{ads.id}"
+                    ),
+                    created_at=ads.created_at,
+                )
+            )
+
     # Search & date filtering
     search_term = search.strip().lower() if search and search.strip() else ""
     filtered: List[UnifiedDatasetItem] = []
@@ -682,15 +1110,28 @@ def list_unified_datasets(
 
     analyzed_tab = sum(1 for r in latest_tab_run.values() if r.status == "completed")
     analyzed_text = sum(1 for r in latest_text_run.values() if r.status == "completed")
+    analyzed_img = sum(1 for r in latest_img_run.values() if r.status == "completed")
+    analyzed_aud = sum(1 for r in latest_aud_run.values() if r.status == "completed")
     issues_tab = sum(r.total_issues for r in latest_tab_run.values() if r.status == "completed")
     issues_text = sum(r.total_issues for r in latest_text_run.values() if r.status == "completed")
+    issues_img = sum(r.total_issues for r in latest_img_run.values() if r.status == "completed")
+    issues_aud = sum(r.total_issues for r in latest_aud_run.values() if r.status == "completed")
+
+    img_only_count = sum(1 for ids in img_all if ids.dataset_mode != "multimodal")
+    aud_only_count = sum(1 for ads in aud_all if ads.dataset_mode != "multimodal")
+    mm_count = sum(1 for ids in img_all if ids.dataset_mode == "multimodal") + sum(
+        1 for ads in aud_all if ads.dataset_mode == "multimodal"
+    )
 
     stats = UnifiedDashboardStats(
-        total_datasets=len(tab_all) + len(text_all),
+        total_datasets=len(tab_all) + len(text_all) + len(img_all) + len(aud_all),
         tabular_count=len(tab_all),
         text_count=len(text_all),
-        datasets_analyzed=analyzed_tab + analyzed_text,
-        issues_detected=issues_tab + issues_text,
+        image_count=img_only_count,
+        audio_count=aud_only_count,
+        multimodal_count=mm_count,
+        datasets_analyzed=analyzed_tab + analyzed_text + analyzed_img + analyzed_aud,
+        issues_detected=issues_tab + issues_text + issues_img + issues_aud,
         corrections_approved=corrections_approved,
     )
     return UnifiedDatasetListResponse(
@@ -702,11 +1143,11 @@ def list_unified_datasets(
 
 @router.get("/analysis/unified", response_model=List[UnifiedAnalysisRunItem])
 def list_unified_analyses(
-    type_filter: Literal["all", "tabular", "text"] = Query(default="all"),
+    type_filter: Literal["all", "tabular", "text", "image", "audio", "multimodal"] = Query(default="all"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Unified list of Tabular and Text analysis runs for the Data Analysis hub."""
+    """Unified list of Tabular, Text, Image, and Multimodal analysis runs."""
     out: List[UnifiedAnalysisRunItem] = []
 
     if type_filter in {"all", "tabular"}:
@@ -789,6 +1230,92 @@ def list_unified_analyses(
                     results_path=f"/text-analysis/{trun.id}",
                     created_at=trun.created_at,
                     completed_at=trun.completed_at,
+                )
+            )
+
+    if type_filter in {"all", "image", "multimodal"}:
+        img_rows = (
+            db.query(ImageAnalysisRun, ImageDataset.filename, ImageDataset.file_type, ImageDataset.dataset_mode)
+            .join(ImageDataset, ImageAnalysisRun.image_dataset_id == ImageDataset.id)
+            .filter(ImageAnalysisRun.user_id == current_user.id)
+            .all()
+        )
+        for irun, fname, ftype, dmode in img_rows:
+            norm_mode = "multimodal" if dmode == "multimodal" else "image"
+            if type_filter != "all" and norm_mode != type_filter:
+                continue
+            isuggs = (
+                db.query(ImageCorrectionSuggestion.status)
+                .filter(ImageCorrectionSuggestion.image_analysis_run_id == irun.id)
+                .all()
+            )
+            ipending = sum(1 for (s,) in isuggs if s == "pending")
+            iapproved = sum(1 for (s,) in isuggs if s == "approved")
+            iapplied = sum(1 for (s,) in isuggs if s == "applied")
+            q_eval = (irun.summary_report or {}).get("quality_evaluation") or {}
+            active_eval = q_eval.get("after") or q_eval.get("before") or {}
+            out.append(
+                UnifiedAnalysisRunItem(
+                    uid=f"{norm_mode}-{irun.id}",
+                    run_id=irun.id,
+                    dataset_id=irun.image_dataset_id,
+                    dataset_type=norm_mode,  # type: ignore[arg-type]
+                    dataset_filename=fname,
+                    file_type=ftype,
+                    dataset_version=None,
+                    status=irun.status,
+                    overall_score=active_eval.get("overall_score"),
+                    total_issues=irun.total_issues,
+                    affected_rows=irun.total_records,
+                    pending_suggestions=ipending,
+                    approved_suggestions=iapproved,
+                    applied_suggestions=iapplied,
+                    results_path=f"/image-analysis/{irun.id}",
+                    created_at=irun.created_at,
+                    completed_at=irun.completed_at,
+                )
+            )
+
+    if type_filter in {"all", "audio", "multimodal"}:
+        aud_rows = (
+            db.query(AudioAnalysisRun, AudioDataset.filename, AudioDataset.file_type, AudioDataset.dataset_mode)
+            .join(AudioDataset, AudioAnalysisRun.audio_dataset_id == AudioDataset.id)
+            .filter(AudioAnalysisRun.user_id == current_user.id)
+            .all()
+        )
+        for arun, fname, ftype, dmode in aud_rows:
+            norm_mode = "multimodal" if dmode == "multimodal" else "audio"
+            if type_filter != "all" and norm_mode != type_filter:
+                continue
+            asuggs = (
+                db.query(AudioCorrectionSuggestion.status)
+                .filter(AudioCorrectionSuggestion.audio_analysis_run_id == arun.id)
+                .all()
+            )
+            apending = sum(1 for (s,) in asuggs if s == "pending")
+            aapproved = sum(1 for (s,) in asuggs if s == "approved")
+            aapplied = sum(1 for (s,) in asuggs if s == "applied")
+            q_eval = (arun.summary_report or {}).get("quality_evaluation") or {}
+            active_eval = q_eval.get("after") or q_eval.get("before") or {}
+            out.append(
+                UnifiedAnalysisRunItem(
+                    uid=f"{norm_mode}-audio-{arun.id}",
+                    run_id=arun.id,
+                    dataset_id=arun.audio_dataset_id,
+                    dataset_type=norm_mode,  # type: ignore[arg-type]
+                    dataset_filename=fname,
+                    file_type=ftype,
+                    dataset_version=None,
+                    status=arun.status,
+                    overall_score=active_eval.get("overall_score"),
+                    total_issues=arun.total_issues,
+                    affected_rows=arun.total_records,
+                    pending_suggestions=apending,
+                    approved_suggestions=aapproved,
+                    applied_suggestions=aapplied,
+                    results_path=f"/audio-analysis/{arun.id}",
+                    created_at=arun.created_at,
+                    completed_at=arun.completed_at,
                 )
             )
 

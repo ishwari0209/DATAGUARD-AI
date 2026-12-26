@@ -91,9 +91,19 @@ export async function checkApiHealth() {
   return response.data;
 }
 
-export async function uploadUnifiedDataset(file, { datasetName = '', onUploadProgress } = {}) {
+export async function uploadUnifiedDataset(fileOrFiles, { datasetName = '', onUploadProgress } = {}) {
   const formData = new FormData();
-  formData.append('file', file);
+  const list = Array.isArray(fileOrFiles)
+    ? fileOrFiles
+    : fileOrFiles instanceof FileList
+    ? Array.from(fileOrFiles)
+    : [fileOrFiles];
+
+  if (list.length === 1) {
+    formData.append('file', list[0]);
+  } else {
+    list.forEach((f) => formData.append('files', f));
+  }
   if (datasetName && datasetName.trim()) {
     formData.append('dataset_name', datasetName.trim());
   }

@@ -8,9 +8,12 @@ import {
   CheckCircle2,
   FileSpreadsheet,
   FileText,
+  Image as ImageIcon,
+  Layers,
   Loader2,
   RefreshCw,
   Sparkles,
+  Volume2,
 } from 'lucide-react';
 import DashboardLayout from '../components/layout/DashboardLayout';
 import { PageTransition } from '../components/common/MotionPrimitives';
@@ -22,6 +25,39 @@ import {
 import { extractApiError } from '../services/api';
 import { useToast } from '../context/ToastContext';
 import { formatBytes } from '../utils/formatters';
+
+const PIPELINE_CATALOG = {
+  tabular: {
+    key: 'tabular',
+    title: 'Tabular Data Quality Pipeline',
+    desc: 'Structured numerical, categorical, duplicate key, anomaly & automated repair agents.',
+    icon: FileSpreadsheet,
+  },
+  text: {
+    key: 'text',
+    title: 'Text Data Quality Pipeline',
+    desc: 'Missing text, exact/normalized/semantic duplicates, noise, spelling/grammar & label validation.',
+    icon: FileText,
+  },
+  image: {
+    key: 'image',
+    title: 'Image Data Quality Pipeline',
+    desc: 'Missing/corrupted images, SHA-256 & pHash duplicates, blur/exposure/noise, format & label checks.',
+    icon: ImageIcon,
+  },
+  audio: {
+    key: 'audio',
+    title: 'Audio Data Quality Pipeline',
+    desc: 'Missing/corrupted audio, container signature & format checks, duration/sample-rate consistency, duplicates & metadata validation.',
+    icon: Volume2,
+  },
+  multimodal: {
+    key: 'multimodal',
+    title: 'Multimodal Data Quality Pipeline',
+    desc: 'Coordinates shared Image Agents, DuplicateTextAgent, and Tabular Metadata Agents without duplicate scans.',
+    icon: Layers,
+  },
+};
 
 export default function DatasetClassifyPage() {
   const { pendingId } = useParams();
@@ -38,6 +74,8 @@ export default function DatasetClassifyPage() {
   const [error, setError] = useState('');
 
   const [selectedType, setSelectedType] = useState('');
+  const [selectedImageColumn, setSelectedImageColumn] = useState('');
+  const [selectedAudioColumn, setSelectedAudioColumn] = useState('');
   const [selectedTextColumn, setSelectedTextColumn] = useState('');
   const [selectedLabelColumn, setSelectedLabelColumn] = useState('');
   const [datasetName, setDatasetName] = useState('');
@@ -45,11 +83,13 @@ export default function DatasetClassifyPage() {
   const syncSelectionFromClassification = (data) => {
     if (!data) return;
     setDatasetName((prev) => prev || data.filename || '');
-    if (data.detected_type === 'tabular' || data.detected_type === 'text') {
+    if (['tabular', 'text', 'image', 'audio', 'multimodal'].includes(data.detected_type)) {
       setSelectedType(data.detected_type);
     } else if (data.supported_types?.length === 1) {
       setSelectedType(data.supported_types[0]);
     }
+    setSelectedImageColumn(data.recommended_image_column || '');
+    setSelectedAudioColumn(data.recommended_audio_column || '');
     setSelectedTextColumn(data.recommended_text_column || '');
     setSelectedLabelColumn(data.recommended_label_column || '');
   };
@@ -118,7 +158,7 @@ export default function DatasetClassifyPage() {
 
   const handleConfirm = async () => {
     if (!selectedType) {
-      setError('Please choose Tabular or Text analysis pipeline before proceeding.');
+      setError('Please choose a dataset pipeline before proceeding.');
       return;
     }
     try {
@@ -126,10 +166,22 @@ export default function DatasetClassifyPage() {
       setError('');
       const res = await confirmDatasetClassification(pendingId, {
         confirmed_type: selectedType,
+        selected_image_column:
+          selectedType === 'multimodal' || selectedType === 'image'
+            ? selectedImageColumn || undefined
+            : undefined,
+        selected_audio_column:
+          selectedType === 'multimodal' || selectedType === 'audio'
+            ? selectedAudioColumn || undefined
+            : undefined,
         selected_text_column:
-          selectedType === 'text' ? selectedTextColumn || undefined : undefined,
+          selectedType === 'text' || selectedType === 'multimodal'
+            ? selectedTextColumn || undefined
+            : undefined,
         selected_label_column:
-          selectedType === 'text' ? selectedLabelColumn || '' : undefined,
+          selectedType === 'text' || selectedType === 'multimodal'
+            ? selectedLabelColumn || ''
+            : undefined,
         dataset_name: datasetName || undefined,
       });
       toast.success(
@@ -216,12 +268,25 @@ export default function DatasetClassifyPage() {
     );
   }
 
-  const supported = classification.supported_types || ['tabular', 'text'];
+  const supported = classification.supported_types?.length
+    ? classification.supported_types
+    : classification.detected_type && PIPELINE_CATALOG[classification.detected_type]
+    ? [classification.detected_type]
+    : ['tabular', 'text'];
   const availableCols = classification.available_columns || [];
   const pipelines = classification.candidate_pipelines || {};
   const sampleRows = classification.sample_preview || [];
   const sampleCols = sampleRows.length > 0 ? Object.keys(sampleRows[0]) : availableCols;
   const isFailed = classification.status === 'failed';
+  const concreteDetectedType =
+    classification.detected_type && PIPELINE_CATALOG[classification.detected_type]
+      ? classification.detected_type
+      : '';
+  const activePipelineKey =
+    (selectedType && PIPELINE_CATALOG[selectedType] ? selectedType : '') || concreteDetectedType;
+  const activePipeline = activePipelineKey ? PIPELINE_CATALOG[activePipelineKey] : null;
+  const activeAgents = activePipelineKey ? pipelines[activePipelineKey] || [] : [];
+  const canSwitchType = supported.length > 1 || !concreteDetectedType || isFailed;
 
   return (
     <DashboardLayout>
@@ -312,7 +377,7 @@ export default function DatasetClassifyPage() {
 
             <div className="rounded-xl border border-sky-100 bg-[#F7FBFF] p-4">
               <p className="text-[11px] font-semibold uppercase text-ink-subtle">Detected Type</p>
-              <div className="mt-1.5 flex items-center gap-2">
+              <div className="mt-1.5 flex items-center gap-2 flex-wrap">
                 {isFailed || classification.detected_type === 'ambiguous' || !classification.detected_type ? (
                   <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-3 py-1 text-xs font-bold text-amber-800">
                     <AlertTriangle className="h-3.5 w-3.5" />
@@ -325,6 +390,32 @@ export default function DatasetClassifyPage() {
                   </span>
                 )}
               </div>
+              {canSwitchType && (
+                <div className="mt-2.5">
+                  <label
+                    htmlFor="dataset-type-override"
+                    className="block text-[10px] font-semibold uppercase text-ink-subtle mb-1"
+                  >
+                    {concreteDetectedType ? 'Override Type' : 'Select Pipeline Type'}
+                  </label>
+                  <select
+                    id="dataset-type-override"
+                    aria-label="Dataset Type"
+                    value={selectedType}
+                    onChange={(e) => setSelectedType(e.target.value)}
+                    className="h-8 w-full rounded-lg border border-sky-200 bg-white px-2.5 text-xs font-semibold text-[#101828] capitalize focus:border-brand-400 focus:outline-none"
+                  >
+                    {!selectedType && <option value="">Choose supported type...</option>}
+                    {supported
+                      .filter((typeKey) => Boolean(PIPELINE_CATALOG[typeKey]))
+                      .map((typeKey) => (
+                        <option key={typeKey} value={typeKey} className="capitalize">
+                          {typeKey.toUpperCase()}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
               {classification.is_mixed && (
                 <p className="mt-1.5 text-[11px] font-medium text-amber-700">
                   Mixed structured + free-text columns detected
@@ -349,11 +440,21 @@ export default function DatasetClassifyPage() {
             <div className="rounded-xl border border-sky-100 bg-[#F7FBFF] p-4">
               <p className="text-[11px] font-semibold uppercase text-ink-subtle">Content Signals</p>
               <p className="mt-1.5 text-xs text-[#101828]">
-                Columns: <strong>{availableCols.length}</strong>
+                {classification.signals?.audio_count !== undefined &&
+                classification.signals?.image_count !== undefined
+                  ? `Audio: ${classification.signals.audio_count} • Images: ${classification.signals.image_count}`
+                  : classification.signals?.audio_count !== undefined
+                  ? `Audio Files: ${classification.signals.audio_count}`
+                  : classification.signals?.image_count !== undefined
+                  ? `Images: ${classification.signals.image_count}`
+                  : `Columns: ${availableCols.length}`}
               </p>
               <p className="mt-0.5 text-[11px] text-ink-muted">
-                Numeric: {classification.signals?.numeric_like_columns?.length ?? 0} &bull; Free-Text:{' '}
-                {classification.signals?.free_text_columns?.length ?? 0}
+                {classification.signals?.audio_count !== undefined
+                  ? `Formats: ${(classification.signals?.formats || []).join(', ') || 'Audio'} • Meta Cols: ${availableCols.length}`
+                  : classification.signals?.image_count !== undefined
+                  ? `Formats: ${(classification.signals?.formats || []).join(', ') || 'Image'} • Meta Cols: ${availableCols.length}`
+                  : `Numeric: ${classification.signals?.numeric_like_columns?.length ?? 0} • Free-Text: ${classification.signals?.free_text_columns?.length ?? 0}`}
               </p>
             </div>
           </div>
@@ -366,71 +467,32 @@ export default function DatasetClassifyPage() {
           )}
         </div>
 
-        {/* Pipeline Selection / Manual Override */}
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-          {[
-            {
-              key: 'tabular',
-              title: 'Tabular Data Quality Pipeline',
-              desc: 'Structured numerical, categorical, duplicate key, anomaly & automated repair agents.',
-              icon: FileSpreadsheet,
-              agents: pipelines.tabular || [],
-              supported: supported.includes('tabular'),
-            },
-            {
-              key: 'text',
-              title: 'Text Data Quality Pipeline',
-              desc: 'Missing text, exact/normalized/semantic duplicates, noise, spelling/grammar & label validation.',
-              icon: FileText,
-              agents: pipelines.text || [],
-              supported: supported.includes('text'),
-            },
-          ].map((opt) => {
-            const Icon = opt.icon;
-            const isSelected = selectedType === opt.key;
+        {/* Active Pipeline Card (renders only the detected / selected pipeline) */}
+        {activePipeline ? (
+          (() => {
+            const Icon = activePipeline.icon;
             return (
-              <button
-                key={opt.key}
-                type="button"
-                disabled={!opt.supported}
-                onClick={() => opt.supported && setSelectedType(opt.key)}
-                className={`text-left rounded-2xl border p-6 transition-all ${
-                  !opt.supported
-                    ? 'cursor-not-allowed border-slate-200 bg-slate-50 opacity-55'
-                    : isSelected
-                    ? 'border-[#101828] bg-white shadow-sky-glow ring-2 ring-brand-400/35'
-                    : 'border-sky-200/80 bg-white/95 hover:border-sky-300 shadow-card'
-                }`}
+              <div
+                data-testid={`pipeline-card-${activePipeline.key}`}
+                className="rounded-2xl border border-[#101828] bg-white p-6 shadow-sky-glow ring-2 ring-brand-400/35"
               >
-                <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start justify-between gap-3 flex-wrap">
                   <div className="flex items-center gap-3">
-                    <div
-                      className={`flex h-10 w-10 items-center justify-center rounded-xl ${
-                        isSelected
-                          ? 'bg-[#101828] text-brand-400'
-                          : 'bg-[#EAF6FF] text-sky-600'
-                      }`}
-                    >
+                    <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#101828] text-brand-400 shrink-0">
                       <Icon className="h-5 w-5" />
                     </div>
                     <div>
-                      <h2 className="text-sm font-bold text-[#101828]">{opt.title}</h2>
-                      <p className="text-xs text-ink-muted">{opt.desc}</p>
+                      <h2 className="text-sm font-bold text-[#101828]">{activePipeline.title}</h2>
+                      <p className="text-xs text-ink-muted">{activePipeline.desc}</p>
                     </div>
                   </div>
-                  {isSelected && (
-                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      Selected
-                    </span>
-                  )}
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    {selectedType && concreteDetectedType && selectedType !== concreteDetectedType
+                      ? 'Manual Selection'
+                      : 'Detected Pipeline'}
+                  </span>
                 </div>
-
-                {!opt.supported && (
-                  <p className="mt-3 text-[11px] font-medium text-rose-600">
-                    Format .{classification.file_type} is not supported by this pipeline.
-                  </p>
-                )}
 
                 <div className="mt-4 space-y-1.5 border-t border-sky-100 pt-3">
                   <p className="text-[11px] font-semibold uppercase text-ink-subtle flex items-center gap-1.5">
@@ -438,7 +500,7 @@ export default function DatasetClassifyPage() {
                     Agents That Will Execute
                   </p>
                   <div className="flex flex-wrap gap-1.5">
-                    {opt.agents.map((ag) => (
+                    {activeAgents.map((ag) => (
                       <span
                         key={ag}
                         className="rounded-md border border-sky-100 bg-[#F7FBFF] px-2 py-0.5 text-[11px] font-medium text-[#101828]"
@@ -448,59 +510,88 @@ export default function DatasetClassifyPage() {
                     ))}
                   </div>
                 </div>
-              </button>
+              </div>
             );
-          })}
-        </div>
-
-        {/* Text Column Selection for Mixed / CSV / JSON Text Selection */}
-        {selectedType === 'text' && availableCols.length > 0 && classification.file_type !== 'txt' && (
-          <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-6 shadow-card">
-            <h2 className="text-sm font-bold text-[#101828]">
-              Select Primary Text Column &amp; Optional Label Column
-            </h2>
-            <p className="mt-0.5 text-xs text-ink-muted">
-              Choose which field holds the text records to analyze (helpful for CSV or mixed datasets with structured metadata).
-            </p>
-            <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div>
-                <label className="mb-1.5 block text-xs font-semibold text-[#101828]">
-                  Primary Text Column
-                </label>
-                <select
-                  value={selectedTextColumn}
-                  onChange={(e) => setSelectedTextColumn(e.target.value)}
-                  className="h-10 w-full rounded-xl border border-sky-200 bg-[#F5FAFF] px-3 text-sm text-[#101828] focus:border-brand-400 focus:outline-none"
-                >
-                  {availableCols.map((col) => (
-                    <option key={col} value={col}>
-                      {col}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="mb-1.5 block text-xs font-semibold text-[#101828]">
-                  Optional Label / Category Column
-                </label>
-                <select
-                  value={selectedLabelColumn}
-                  onChange={(e) => setSelectedLabelColumn(e.target.value)}
-                  className="h-10 w-full rounded-xl border border-sky-200 bg-[#F5FAFF] px-3 text-sm text-[#101828] focus:border-brand-400 focus:outline-none"
-                >
-                  <option value="">None (no label column)</option>
-                  {availableCols
-                    .filter((col) => col !== selectedTextColumn)
-                    .map((col) => (
-                      <option key={col} value={col}>
-                        {col}
-                      </option>
-                    ))}
-                </select>
-              </div>
-            </div>
+          })()
+        ) : (
+          <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-6 text-xs text-amber-900">
+            Select a supported pipeline type in the <strong>Detected Type</strong> card above to inspect the agents that will execute.
           </div>
         )}
+
+        {/* Column Selection for Text or Multimodal Selection */}
+        {(selectedType === 'text' || selectedType === 'multimodal') &&
+          availableCols.length > 0 &&
+          classification.file_type !== 'txt' && (
+            <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-6 shadow-card">
+              <h2 className="text-sm font-bold text-[#101828]">
+                {selectedType === 'multimodal'
+                  ? 'Select Image Path, Optional Text & Label Columns'
+                  : 'Select Primary Text Column & Optional Label Column'}
+              </h2>
+              <p className="mt-0.5 text-xs text-ink-muted">
+                Choose which fields hold the image path references, text records, or category labels.
+              </p>
+              <div className={`mt-4 grid grid-cols-1 gap-4 ${selectedType === 'multimodal' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'}`}>
+                {selectedType === 'multimodal' && (
+                  <div>
+                    <label className="mb-1.5 block text-xs font-semibold text-[#101828]">
+                      Image Reference Column
+                    </label>
+                    <select
+                      value={selectedImageColumn}
+                      onChange={(e) => setSelectedImageColumn(e.target.value)}
+                      className="h-10 w-full rounded-xl border border-sky-200 bg-[#F5FAFF] px-3 text-sm text-[#101828] focus:border-brand-400 focus:outline-none"
+                    >
+                      {availableCols.map((col) => (
+                        <option key={col} value={col}>
+                          {col}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+                <div>
+                  <label className="mb-1.5 block text-xs font-semibold text-[#101828]">
+                    {selectedType === 'multimodal' ? 'Optional Text Column' : 'Primary Text Column'}
+                  </label>
+                  <select
+                    value={selectedTextColumn}
+                    onChange={(e) => setSelectedTextColumn(e.target.value)}
+                    className="h-10 w-full rounded-xl border border-sky-200 bg-[#F5FAFF] px-3 text-sm text-[#101828] focus:border-brand-400 focus:outline-none"
+                  >
+                    {selectedType === 'multimodal' && <option value="">None (no text column)</option>}
+                    {availableCols
+                      .filter((col) => col !== selectedImageColumn)
+                      .map((col) => (
+                        <option key={col} value={col}>
+                          {col}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-xs font-semibold text-[#101828]">
+                    Optional Label / Category Column
+                  </label>
+                  <select
+                    value={selectedLabelColumn}
+                    onChange={(e) => setSelectedLabelColumn(e.target.value)}
+                    className="h-10 w-full rounded-xl border border-sky-200 bg-[#F5FAFF] px-3 text-sm text-[#101828] focus:border-brand-400 focus:outline-none"
+                  >
+                    <option value="">None (no label column)</option>
+                    {availableCols
+                      .filter((col) => col !== selectedTextColumn && col !== selectedImageColumn)
+                      .map((col) => (
+                        <option key={col} value={col}>
+                          {col}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+          )}
 
         {/* Quick Sample Preview */}
         {sampleRows.length > 0 && (

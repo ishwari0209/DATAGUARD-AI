@@ -281,3 +281,49 @@ def test_api_merge_conflicts_rejected_duplicates_immutability_and_validation(dup
 
     # Original uploaded file strictly immutable
     assert next(upload_dir.glob("*.csv")).read_bytes() == orig_bytes
+
+
+def test_grouping_columns_not_classified_as_unique_duplicates_and_potential_conflict() -> None:
+    """Grouping columns like speaker_id, category, and group_id must not trigger key_based_duplicate."""
+    df_audio_meta = pd.DataFrame(
+        [
+            {
+                "record_id": "rec_001",
+                "speaker_id": "spk_42",
+                "category": "greeting",
+                "group_id": "grp_a",
+                "audio_path": "clips/spk42_01.wav",
+                "language": "en",
+            },
+            {
+                "record_id": "rec_002",
+                "speaker_id": "spk_42",
+                "category": "greeting",
+                "group_id": "grp_a",
+                "audio_path": "clips/spk42_02.wav",
+                "language": "en",
+            },
+            {
+                "record_id": "rec_003",
+                "speaker_id": "spk_42",
+                "category": "question",
+                "group_id": "grp_a",
+                "audio_path": "clips/spk42_03.wav",
+                "language": "fr",
+            },
+        ]
+    )
+    res_default = run_duplicate_agent(df_audio_meta)
+    assert res_default["duplicate_groups"] == []
+    assert res_default["exact_duplicate_count"] == 0
+    assert res_default["key_duplicate_count"] == 0
+
+    # If explicitly asked to inspect a grouping column, collisions across distinct records become potential_key_conflict
+    res_explicit = run_duplicate_agent(df_audio_meta, duplicate_columns=["speaker_id"])
+    groups = res_explicit["duplicate_groups"]
+    assert len(groups) == 1
+    assert groups[0]["duplicate_type"] == "potential_key_conflict"
+    assert groups[0]["recommended_action"] == "manual_review"
+    action_keys = [a["key"] for a in groups[0]["available_actions"]]
+    assert "keep_one_remove_duplicates" not in action_keys
+    assert "dismiss_issue" in action_keys
