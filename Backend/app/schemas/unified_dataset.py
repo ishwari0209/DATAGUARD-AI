@@ -11,7 +11,9 @@ class UnifiedUploadClassificationResponse(BaseModel):
     file_size: int
     status: Literal["pending", "processing", "completed", "failed"] = "pending"
     current_stage: str = "queued"
-    detected_type: Optional[Literal["tabular", "text", "image", "audio", "multimodal", "ambiguous"]] = None
+    detected_type: Optional[
+        Literal["tabular", "text", "image", "audio", "multimodal", "conversational", "ambiguous"]
+    ] = None
     confidence: Optional[float] = None
     is_ambiguous: bool = False
     is_mixed: bool = False
@@ -34,16 +36,20 @@ class UnifiedUploadClassificationResponse(BaseModel):
 
 
 class UnifiedConfirmRequest(BaseModel):
-    confirmed_type: Literal["tabular", "text", "image", "audio", "multimodal"]
+    confirmed_type: Literal["tabular", "text", "image", "audio", "multimodal", "conversational"]
     selected_image_column: Optional[str] = Field(default=None, max_length=255)
     selected_audio_column: Optional[str] = Field(default=None, max_length=255)
     selected_text_column: Optional[str] = Field(default=None, max_length=255)
     selected_label_column: Optional[str] = Field(default=None, max_length=255)
+    selected_conversation_column: Optional[str] = Field(default=None, max_length=255)
+    selected_turn_column: Optional[str] = Field(default=None, max_length=255)
+    selected_speaker_column: Optional[str] = Field(default=None, max_length=255)
+    selected_timestamp_column: Optional[str] = Field(default=None, max_length=255)
     dataset_name: Optional[str] = Field(default=None, max_length=255)
 
 
 class UnifiedConfirmResponse(BaseModel):
-    confirmed_type: Literal["tabular", "text", "image", "audio", "multimodal"]
+    confirmed_type: Literal["tabular", "text", "image", "audio", "multimodal", "conversational"]
     dataset_id: int
     filename: str
     preview_path: str
@@ -54,7 +60,7 @@ class UnifiedConfirmResponse(BaseModel):
 class UnifiedDatasetItem(BaseModel):
     uid: str
     id: int
-    dataset_type: Literal["tabular", "text", "image", "audio", "multimodal"]
+    dataset_type: Literal["tabular", "text", "image", "audio", "multimodal", "conversational"]
     filename: str
     file_type: str
     file_size: int
@@ -79,6 +85,7 @@ class UnifiedDashboardStats(BaseModel):
     image_count: int = 0
     audio_count: int = 0
     multimodal_count: int = 0
+    conversational_count: int = 0
     datasets_analyzed: int
     issues_detected: int
     corrections_approved: int
@@ -94,7 +101,7 @@ class UnifiedAnalysisRunItem(BaseModel):
     uid: str
     run_id: int
     dataset_id: int
-    dataset_type: Literal["tabular", "text", "image", "audio", "multimodal"]
+    dataset_type: Literal["tabular", "text", "image", "audio", "multimodal", "conversational"]
     dataset_filename: str
     file_type: str
     dataset_version: Optional[str] = None

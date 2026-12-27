@@ -26,6 +26,7 @@ import {
 import DashboardLayout from '../components/layout/DashboardLayout';
 import AuthorizedImage from '../components/common/AuthorizedImage';
 import ImageQualityEvaluationSection from '../components/analysis/ImageQualityEvaluationSection';
+import KeepOneOccurrenceModal from '../components/analysis/KeepOneOccurrenceModal';
 import { PageTransition } from '../components/common/MotionPrimitives';
 import {
   applyImageCorrections,
@@ -96,6 +97,7 @@ export default function ImageAnalysisDashboardPage() {
   const [editActionMode, setEditActionMode] = useState(null);
   const [confirmModal, setConfirmModal] = useState(null);
   const [detailModal, setDetailModal] = useState(null);
+  const [keepOneModal, setKeepOneModal] = useState(null);
 
   const fetchResults = useCallback(
     async (targetPage = page, { silent = false } = {}) => {
@@ -211,22 +213,36 @@ export default function ImageAnalysisDashboardPage() {
   const handleDecide = async (
     suggestionId,
     decision,
-    { selectedAction = null, editedValue = null, confirmDestructive = false } = {}
+    {
+      selectedAction = null,
+      editedValue = null,
+      confirmDestructive = false,
+      retainedRecordId = null,
+      retainedRowNumber = null,
+    } = {}
   ) => {
     if (busySuggestionId === suggestionId) return;
     try {
       setBusySuggestionId(suggestionId);
-      const res = await decideImageSuggestion(suggestionId, {
+      const payload = {
         decision,
         selected_action: selectedAction,
         edited_value: editedValue,
         confirm_destructive: confirmDestructive,
-      });
+      };
+      if (retainedRecordId !== null && retainedRecordId !== undefined) {
+        payload.retained_record_id = retainedRecordId;
+      }
+      if (retainedRowNumber !== null && retainedRowNumber !== undefined) {
+        payload.retained_row_number = retainedRowNumber;
+      }
+      const res = await decideImageSuggestion(suggestionId, payload);
       toast.success(res.message || `Suggestion ${decision}.`, 'Decision Saved');
       setEditingSuggestionId(null);
       setEditDraft('');
       setEditActionMode(null);
       setConfirmModal(null);
+      setKeepOneModal(null);
       await Promise.all([fetchResults(page, { silent: true }), loadHistory()]);
     } catch (err) {
       toast.error(extractApiError(err, 'Failed to update decision.'));
@@ -812,6 +828,43 @@ export default function ImageAnalysisDashboardPage() {
                               <button
                                 type="button"
                                 disabled={isBusy}
+                                onClick={() => {
+                                  const rawHashes = Array.isArray(iss.details?.hashes) ? iss.details.hashes : [];
+                                  const occs =
+                                    rawHashes.length >= 2
+                                      ? rawHashes.map((entry, idx) => ({
+                                          record_id: entry.record_id,
+                                          row_number: entry.row_number ?? null,
+                                          preview: entry.image_path || entry.record_id,
+                                          is_first: idx === 0,
+                                        }))
+                                      : [
+                                          {
+                                            record_id: iss.matched_record_id || `${iss.record_id}_orig`,
+                                            row_number: iss.details?.matched_row_number ?? null,
+                                            preview:
+                                              iss.matched_image_path || iss.matched_record_id || 'Original Image',
+                                            is_first: true,
+                                          },
+                                          {
+                                            record_id: iss.record_id,
+                                            row_number: iss.row_number ?? null,
+                                            preview: iss.image_path || iss.record_id || 'Duplicate Image',
+                                            is_first: false,
+                                          },
+                                        ];
+                                  setKeepOneModal({
+                                    suggestionId: sugg.id,
+                                    occurrences: occs,
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1 rounded-xl border border-sky-200 bg-white hover:bg-[#EAF6FF] px-3 py-1.5 text-xs font-semibold text-sky-800"
+                              >
+                                Keep One
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
                                 onClick={() => handleDecide(sugg.id, 'approved', { selectedAction: 'keep_original_delete_copy' })}
                                 className="inline-flex items-center gap-1 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 px-3 py-1.5 text-xs font-semibold text-amber-900"
                               >
@@ -1120,6 +1173,23 @@ export default function ImageAnalysisDashboardPage() {
           </div>
         </div>
       )}
+
+      <KeepOneOccurrenceModal
+        isOpen={Boolean(keepOneModal)}
+        occurrences={keepOneModal?.occurrences || []}
+        title="Keep One Duplicate Image"
+        description="Choose which image occurrence to retain in the cleaned dataset. Unselected occurrences will be removed on Apply; original uploads remain unchanged."
+        busy={busySuggestionId === keepOneModal?.suggestionId}
+        onCancel={() => setKeepOneModal(null)}
+        onConfirm={(chosen) =>
+          handleDecide(keepOneModal.suggestionId, 'approved', {
+            selectedAction: 'keep_one',
+            confirmDestructive: true,
+            retainedRecordId: chosen.record_id,
+            retainedRowNumber: chosen.row_number ?? null,
+          })
+        }
+      />
     </DashboardLayout>
   );
 }

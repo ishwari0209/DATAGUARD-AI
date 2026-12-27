@@ -112,6 +112,8 @@ export async function decideTextSuggestion(
     decision,
     edited_text = null,
     selected_action = null,
+    retained_record_id = null,
+    retained_row_number = null,
     confirm_destructive = false,
     notes = null,
   }
@@ -122,6 +124,12 @@ export async function decideTextSuggestion(
   }
   if (selected_action !== null && selected_action !== undefined) {
     payload.selected_action = selected_action;
+  }
+  if (retained_record_id !== null && retained_record_id !== undefined) {
+    payload.retained_record_id = retained_record_id;
+  }
+  if (retained_row_number !== null && retained_row_number !== undefined) {
+    payload.retained_row_number = retained_row_number;
   }
   const response = await api.post(`/text-suggestions/${suggestionId}/decision`, payload);
   return response.data;

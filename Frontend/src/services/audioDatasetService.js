@@ -48,11 +48,21 @@ export async function getAudioAnalysisResults(runId, params = {}) {
 
 export async function decideAudioSuggestion(
   suggestionId,
-  { decision, selected_action = null, edited_value = null, confirm_destructive = false, notes = null }
+  {
+    decision,
+    selected_action = null,
+    edited_value = null,
+    retained_record_id = null,
+    retained_row_number = null,
+    confirm_destructive = false,
+    notes = null,
+  }
 ) {
   const payload = { decision, confirm_destructive, notes };
   if (selected_action) payload.selected_action = selected_action;
   if (edited_value !== null && edited_value !== undefined) payload.edited_value = edited_value;
+  if (retained_record_id !== null && retained_record_id !== undefined) payload.retained_record_id = retained_record_id;
+  if (retained_row_number !== null && retained_row_number !== undefined) payload.retained_row_number = retained_row_number;
   const response = await api.post(`/audio-suggestions/${suggestionId}/decision`, payload);
   return response.data;
 }

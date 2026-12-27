@@ -551,6 +551,8 @@ def decide_image_suggestion_endpoint(
         confirm_destructive=payload.confirm_destructive,
         notes=payload.notes,
         db=db,
+        retained_record_id=payload.retained_record_id,
+        retained_row_number=payload.retained_row_number,
     )
     return ImageCorrectionDecisionResponse(
         message=f"Image suggestion {updated.status}.",

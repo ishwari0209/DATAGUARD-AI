@@ -26,6 +26,7 @@ import {
 import DashboardLayout from '../components/layout/DashboardLayout';
 import { PageTransition } from '../components/common/MotionPrimitives';
 import TextQualityEvaluationSection from '../components/analysis/TextQualityEvaluationSection';
+import KeepOneOccurrenceModal from '../components/analysis/KeepOneOccurrenceModal';
 import {
   applyTextCorrections,
   bulkDecideTextSuggestions,
@@ -86,6 +87,7 @@ export default function TextAnalysisDashboardPage() {
 
   const [editingSuggestionId, setEditingSuggestionId] = useState(null);
   const [editDraft, setEditDraft] = useState('');
+  const [keepOneState, setKeepOneState] = useState(null);
   const [confirmModal, setConfirmModal] = useState(null);
 
   const [selectedIssue, setSelectedIssue] = useState(null);
@@ -223,7 +225,13 @@ export default function TextAnalysisDashboardPage() {
   const handleDecideSuggestion = async (
     suggestionId,
     decision,
-    { editedText = null, selectedAction = null, confirmDestructive = false } = {}
+    {
+      editedText = null,
+      selectedAction = null,
+      retainedRecordId = null,
+      retainedRowNumber = null,
+      confirmDestructive = false,
+    } = {}
   ) => {
     if (busySuggestionId === suggestionId) return;
     try {
@@ -232,6 +240,8 @@ export default function TextAnalysisDashboardPage() {
         decision,
         edited_text: editedText,
         selected_action: selectedAction,
+        retained_record_id: retainedRecordId,
+        retained_row_number: retainedRowNumber,
         confirm_destructive: confirmDestructive,
       });
       toast.success(
@@ -239,7 +249,9 @@ export default function TextAnalysisDashboardPage() {
           ? 'Custom text saved & approved.'
           : selectedAction === 'keep_both'
           ? 'Approved to keep both records unchanged.'
-          : selectedAction === 'keep_original_delete_copy'
+          : selectedAction === 'keep_one'
+          ? 'Approved: Keep selected occurrence & remove duplicate copy.'
+          : selectedAction === 'keep_original_delete_copy' || selectedAction === 'delete_copies'
           ? 'Approved: Keep original & delete duplicate copy.'
           : selectedAction === 'delete_both'
           ? 'Approved: Delete both matched records (staged for Apply).'
@@ -250,6 +262,7 @@ export default function TextAnalysisDashboardPage() {
       );
       setEditingSuggestionId(null);
       setEditDraft('');
+      setKeepOneState(null);
       setConfirmModal(null);
       await Promise.all([fetchResults(page, { silent: true }), loadHistory()]);
     } catch (err) {
@@ -1323,6 +1336,33 @@ export default function TextAnalysisDashboardPage() {
 
                             <button
                               type="button"
+                              disabled={isBusy}
+                              onClick={() =>
+                                setKeepOneState({
+                                  suggestion: linkedSugg,
+                                  occurrences: [
+                                    {
+                                      record_id: issue.matched_record_id || 'Anchor',
+                                      row_number: anchorRow || null,
+                                      preview: issue.matched_text || '',
+                                      is_first: true,
+                                    },
+                                    {
+                                      record_id: issue.record_id,
+                                      row_number: issue.row_number || null,
+                                      preview: issue.original_text || '',
+                                      is_first: false,
+                                    },
+                                  ],
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 px-3 py-1.5 text-xs font-semibold text-indigo-800 disabled:opacity-50"
+                            >
+                              Keep One
+                            </button>
+
+                            <button
+                              type="button"
                               disabled={
                                 isBusy ||
                                 (suggStatus === 'approved' && activeAction === 'delete_both')
@@ -1639,6 +1679,21 @@ export default function TextAnalysisDashboardPage() {
             </div>
           </div>
         )}
+
+        <KeepOneOccurrenceModal
+          isOpen={Boolean(keepOneState)}
+          occurrences={keepOneState?.occurrences || []}
+          busy={Boolean(busySuggestionId)}
+          onCancel={() => setKeepOneState(null)}
+          onConfirm={(chosen) =>
+            handleDecideSuggestion(keepOneState.suggestion.id, 'approved', {
+              selectedAction: 'keep_one',
+              retainedRecordId: chosen?.record_id,
+              retainedRowNumber: chosen?.row_number,
+              confirmDestructive: true,
+            })
+          }
+        />
 
         {/* Destructive Action Confirmation Dialog */}
         {confirmModal && (

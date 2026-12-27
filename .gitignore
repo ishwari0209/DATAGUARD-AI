@@ -22,3 +22,9 @@ dist/
 .DS_Store
 Thumbs.db
 *.log
+# Runtime uploaded files and generated storage
+Backend/storage/audio_datasets/
+Backend/storage/image_datasets/
+Backend/storage/image_thumbnails/
+Backend/storage/pending_uploads/
+Backend/storage/conversation_datasets/

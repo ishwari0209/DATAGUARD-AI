@@ -22,6 +22,8 @@ import ImageDatasetPreviewPage from './pages/ImageDatasetPreviewPage';
 import ImageAnalysisDashboardPage from './pages/ImageAnalysisDashboardPage';
 import AudioDatasetPreviewPage from './pages/AudioDatasetPreviewPage';
 import AudioAnalysisDashboardPage from './pages/AudioAnalysisDashboardPage';
+import ConversationDatasetPreviewPage from './pages/ConversationDatasetPreviewPage';
+import ConversationAnalysisDashboardPage from './pages/ConversationAnalysisDashboardPage';
 import ComingSoonPage from './pages/ComingSoonPage';
 
 export default function App() {
@@ -189,6 +191,22 @@ export default function App() {
                 element={
                   <ProtectedRoute>
                     <AudioAnalysisDashboardPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/conversation-datasets/:id"
+                element={
+                  <ProtectedRoute>
+                    <ConversationDatasetPreviewPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/conversation-analysis/:runId"
+                element={
+                  <ProtectedRoute>
+                    <ConversationAnalysisDashboardPage />
                   </ProtectedRoute>
                 }
               />

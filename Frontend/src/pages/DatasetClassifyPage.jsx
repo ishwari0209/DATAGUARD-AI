@@ -11,6 +11,7 @@ import {
   Image as ImageIcon,
   Layers,
   Loader2,
+  MessageSquare,
   RefreshCw,
   Sparkles,
   Volume2,
@@ -57,6 +58,12 @@ const PIPELINE_CATALOG = {
     desc: 'Coordinates shared Image Agents, DuplicateTextAgent, and Tabular Metadata Agents without duplicate scans.',
     icon: Layers,
   },
+  conversational: {
+    key: 'conversational',
+    title: 'Conversational Data Quality Pipeline',
+    desc: 'Coordinates reused Text Quality Agents with Conversation Structure & Consistency Agents via LangGraph.',
+    icon: MessageSquare,
+  },
 };
 
 export default function DatasetClassifyPage() {
@@ -78,20 +85,29 @@ export default function DatasetClassifyPage() {
   const [selectedAudioColumn, setSelectedAudioColumn] = useState('');
   const [selectedTextColumn, setSelectedTextColumn] = useState('');
   const [selectedLabelColumn, setSelectedLabelColumn] = useState('');
+  const [selectedConversationColumn, setSelectedConversationColumn] = useState('');
+  const [selectedTurnColumn, setSelectedTurnColumn] = useState('');
+  const [selectedSpeakerColumn, setSelectedSpeakerColumn] = useState('');
+  const [selectedTimestampColumn, setSelectedTimestampColumn] = useState('');
   const [datasetName, setDatasetName] = useState('');
 
   const syncSelectionFromClassification = (data) => {
     if (!data) return;
     setDatasetName((prev) => prev || data.filename || '');
-    if (['tabular', 'text', 'image', 'audio', 'multimodal'].includes(data.detected_type)) {
+    if (['tabular', 'text', 'image', 'audio', 'multimodal', 'conversational'].includes(data.detected_type)) {
       setSelectedType(data.detected_type);
     } else if (data.supported_types?.length === 1) {
       setSelectedType(data.supported_types[0]);
     }
+    const convSchema = data.signals?.conversation_schema || {};
     setSelectedImageColumn(data.recommended_image_column || '');
     setSelectedAudioColumn(data.recommended_audio_column || '');
-    setSelectedTextColumn(data.recommended_text_column || '');
+    setSelectedTextColumn(convSchema.message_column || data.recommended_text_column || '');
     setSelectedLabelColumn(data.recommended_label_column || '');
+    setSelectedConversationColumn(convSchema.conversation_column || '');
+    setSelectedTurnColumn(convSchema.turn_column || '');
+    setSelectedSpeakerColumn(convSchema.speaker_column || data.recommended_label_column || '');
+    setSelectedTimestampColumn(convSchema.timestamp_column || '');
   };
 
   useEffect(() => {
@@ -175,13 +191,21 @@ export default function DatasetClassifyPage() {
             ? selectedAudioColumn || undefined
             : undefined,
         selected_text_column:
-          selectedType === 'text' || selectedType === 'multimodal'
+          selectedType === 'text' || selectedType === 'multimodal' || selectedType === 'conversational'
             ? selectedTextColumn || undefined
             : undefined,
         selected_label_column:
           selectedType === 'text' || selectedType === 'multimodal'
             ? selectedLabelColumn || ''
             : undefined,
+        selected_conversation_column:
+          selectedType === 'conversational' ? selectedConversationColumn || '' : undefined,
+        selected_turn_column:
+          selectedType === 'conversational' ? selectedTurnColumn || '' : undefined,
+        selected_speaker_column:
+          selectedType === 'conversational' ? selectedSpeakerColumn || '' : undefined,
+        selected_timestamp_column:
+          selectedType === 'conversational' ? selectedTimestampColumn || '' : undefined,
         dataset_name: datasetName || undefined,
       });
       toast.success(
@@ -516,6 +540,45 @@ export default function DatasetClassifyPage() {
         ) : (
           <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-6 text-xs text-amber-900">
             Select a supported pipeline type in the <strong>Detected Type</strong> card above to inspect the agents that will execute.
+          </div>
+        )}
+
+        {/* Column Selection for Conversational Datasets */}
+        {selectedType === 'conversational' && availableCols.length > 0 && (
+          <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-6 shadow-card">
+            <h2 className="text-sm font-bold text-[#101828]">
+              Configure Conversational Schema Mapping
+            </h2>
+            <p className="mt-0.5 text-xs text-ink-muted">
+              Map conversation ID, turn number, speaker role, message content, and timestamp columns.
+            </p>
+            <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+              {[
+                { label: 'Conversation ID', val: selectedConversationColumn, set: setSelectedConversationColumn, optional: true },
+                { label: 'Turn Number', val: selectedTurnColumn, set: setSelectedTurnColumn, optional: true },
+                { label: 'Speaker Role', val: selectedSpeakerColumn, set: setSelectedSpeakerColumn, optional: true },
+                { label: 'Message Column', val: selectedTextColumn, set: setSelectedTextColumn, optional: false },
+                { label: 'Timestamp', val: selectedTimestampColumn, set: setSelectedTimestampColumn, optional: true },
+              ].map((colCfg) => (
+                <div key={colCfg.label}>
+                  <label className="mb-1.5 block text-xs font-semibold text-[#101828]">
+                    {colCfg.label}
+                  </label>
+                  <select
+                    value={colCfg.val}
+                    onChange={(e) => colCfg.set(e.target.value)}
+                    className="h-10 w-full rounded-xl border border-sky-200 bg-[#F5FAFF] px-3 text-sm text-[#101828] focus:border-brand-400 focus:outline-none"
+                  >
+                    {colCfg.optional && <option value="">None / Auto</option>}
+                    {availableCols.map((col) => (
+                      <option key={col} value={col}>
+                        {col}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 

@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     IMAGE_UPLOAD_DIR: str = str(BASE_DIR / "storage" / "image_datasets")
     IMAGE_THUMBNAIL_DIR: str = str(BASE_DIR / "storage" / "image_thumbnails")
     AUDIO_UPLOAD_DIR: str = str(BASE_DIR / "storage" / "audio_datasets")
+    CONVERSATION_UPLOAD_DIR: str = str(BASE_DIR / "storage" / "conversation_datasets")
     PENDING_UPLOAD_DIR: str = str(BASE_DIR / "storage" / "pending_uploads")
     PREVIEW_MAX_ROWS: int = 20
 
@@ -104,6 +105,13 @@ class Settings(BaseSettings):
     @property
     def audio_upload_path(self) -> Path:
         path = Path(self.AUDIO_UPLOAD_DIR)
+        if not path.is_absolute():
+            path = (BASE_DIR / path).resolve()
+        return path
+
+    @property
+    def conversation_upload_path(self) -> Path:
+        path = Path(self.CONVERSATION_UPLOAD_DIR)
         if not path.is_absolute():
             path = (BASE_DIR / path).resolve()
         return path

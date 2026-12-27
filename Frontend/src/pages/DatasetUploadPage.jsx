@@ -227,7 +227,7 @@ export default function DatasetUploadPage() {
             </div>
 
             <h2 className="mt-4 text-lg font-semibold text-[#101828]">
-              Drag and drop Tabular, Text, Image, Audio or Multimodal datasets here
+              Drag and drop Tabular, Text, Image, Audio, Conversional or Multimodal datasets here
             </h2>
             <p className="mt-1 text-xs text-ink-muted sm:text-sm">
               Upload single files, multiple images, images + CSV metadata, or a ZIP archive with nested folders.
@@ -256,7 +256,9 @@ export default function DatasetUploadPage() {
               <span className="rounded-full border border-sky-200/80 bg-white px-3.5 py-1">
                 Audio: <strong className="text-[#101828]">MP3, WAV, FLAC, OGG</strong>
               </span> 
-             
+               <span className="rounded-full border border-sky-200/80 bg-white px-3.5 py-1">
+                Conversional: <strong className="text-[#101828]">MP3, WAV, FLAC, OGG</strong>
+              </span> 
               <span className="rounded-full border border-sky-200/80 bg-white px-3.5 py-1">
                 Max per file: <strong className="text-[#101828]">{MAX_FILE_SIZE_MB} MB</strong>
               </span>

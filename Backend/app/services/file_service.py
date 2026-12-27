@@ -65,6 +65,13 @@ def ensure_audio_upload_directory() -> Path:
     return audio_dir
 
 
+def ensure_conversation_upload_directory() -> Path:
+    """Ensure the conversational dataset storage directory exists and return its resolved path."""
+    conv_dir = get_settings().conversation_upload_path.resolve()
+    conv_dir.mkdir(parents=True, exist_ok=True)
+    return conv_dir
+
+
 def _resolve_in_dir(base_dir: Path, stored_filename: str) -> Path:
     if (
         not stored_filename
@@ -104,6 +111,11 @@ def resolve_safe_evaluation_path(stored_filename: str) -> Path:
 def resolve_safe_text_path(stored_filename: str) -> Path:
     """Resolve a text dataset filename strictly inside the text upload directory."""
     return _resolve_in_dir(ensure_text_upload_directory(), stored_filename)
+
+
+def resolve_safe_conversation_path(stored_filename: str) -> Path:
+    """Resolve a conversational dataset filename strictly inside the conversation upload directory."""
+    return _resolve_in_dir(ensure_conversation_upload_directory(), stored_filename)
 
 
 def resolve_safe_image_bundle_dir(bundle_id: str) -> Path:
@@ -318,6 +330,22 @@ def save_validated_file(content: bytes, file_type: str) -> Tuple[str, str]:
     return stored_filename, stored_filename
 
 
+def save_conversation_file(content: bytes, file_type: str) -> Tuple[str, str]:
+    """Persist a validated raw conversational dataset file without modifying original bytes."""
+    conv_dir = ensure_conversation_upload_directory()
+    stored_filename = f"conv_{uuid.uuid4().hex}.{file_type}"
+    target_path = (conv_dir / stored_filename).resolve()
+
+    if target_path.parent != conv_dir:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to resolve safe conversational storage path.",
+        )
+
+    target_path.write_bytes(content)
+    return stored_filename, stored_filename
+
+
 def save_cleaned_file(content: bytes, file_type: str) -> Tuple[str, Path]:
     """Persist a newly generated cleaned dataset export separately from original uploads."""
     cleaned_dir = ensure_cleaned_directory()
@@ -366,6 +394,22 @@ def save_text_file(content: bytes, file_type: str) -> Tuple[str, str]:
     return stored_filename, stored_filename
 
 
+def save_conversation_file(content: bytes, file_type: str) -> Tuple[str, str]:
+    """Persist a validated raw conversational dataset file without modifying original bytes."""
+    conv_dir = ensure_conversation_upload_directory()
+    stored_filename = f"conv_{uuid.uuid4().hex}.{file_type}"
+    target_path = (conv_dir / stored_filename).resolve()
+
+    if target_path.parent != conv_dir:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to resolve safe conversational storage path.",
+        )
+
+    target_path.write_bytes(content)
+    return stored_filename, stored_filename
+
+
 def delete_stored_file(stored_filename: str) -> None:
     """Delete a stored upload dataset file safely if present."""
     try:
@@ -400,6 +444,16 @@ def delete_text_file(stored_filename: str) -> None:
     """Delete a stored text dataset file safely if present."""
     try:
         file_path = resolve_safe_text_path(stored_filename)
+    except HTTPException:
+        return
+    if file_path.is_file():
+        file_path.unlink()
+
+
+def delete_conversation_file(stored_filename: str) -> None:
+    """Delete a stored conversational dataset file safely if present."""
+    try:
+        file_path = resolve_safe_conversation_path(stored_filename)
     except HTTPException:
         return
     if file_path.is_file():

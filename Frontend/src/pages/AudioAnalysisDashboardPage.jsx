@@ -29,6 +29,7 @@ import {
 import DashboardLayout from '../components/layout/DashboardLayout';
 import AudioQualityEvaluationSection from '../components/analysis/AudioQualityEvaluationSection';
 import AudioChartsSection from '../components/analysis/AudioChartsSection';
+import KeepOneOccurrenceModal from '../components/analysis/KeepOneOccurrenceModal';
 import { PageTransition } from '../components/common/MotionPrimitives';
 import {
   applyAudioCorrections,
@@ -100,6 +101,7 @@ export default function AudioAnalysisDashboardPage() {
   const [editActionMode, setEditActionMode] = useState(null);
   const [confirmModal, setConfirmModal] = useState(null);
   const [detailModal, setDetailModal] = useState(null);
+  const [keepOneModal, setKeepOneModal] = useState(null);
 
   const fetchResults = useCallback(
     async (targetPage = page, { silent = false } = {}) => {
@@ -216,22 +218,36 @@ export default function AudioAnalysisDashboardPage() {
   const handleDecide = async (
     suggestionId,
     decision,
-    { selectedAction = null, editedValue = null, confirmDestructive = false } = {}
+    {
+      selectedAction = null,
+      editedValue = null,
+      confirmDestructive = false,
+      retainedRecordId = null,
+      retainedRowNumber = null,
+    } = {}
   ) => {
     if (busySuggestionId === suggestionId) return;
     try {
       setBusySuggestionId(suggestionId);
-      const res = await decideAudioSuggestion(suggestionId, {
+      const payload = {
         decision,
         selected_action: selectedAction,
         edited_value: editedValue,
         confirm_destructive: confirmDestructive,
-      });
+      };
+      if (retainedRecordId !== null && retainedRecordId !== undefined) {
+        payload.retained_record_id = retainedRecordId;
+      }
+      if (retainedRowNumber !== null && retainedRowNumber !== undefined) {
+        payload.retained_row_number = retainedRowNumber;
+      }
+      const res = await decideAudioSuggestion(suggestionId, payload);
       toast.success(res.message || `Suggestion ${decision}.`, 'Decision Saved');
       setEditingSuggestionId(null);
       setEditDraft('');
       setEditActionMode(null);
       setConfirmModal(null);
+      setKeepOneModal(null);
       await Promise.all([fetchResults(page, { silent: true }), loadHistory()]);
     } catch (err) {
       toast.error(extractApiError(err, 'Failed to update audio decision.'));
@@ -896,6 +912,43 @@ export default function AudioAnalysisDashboardPage() {
                               <button
                                 type="button"
                                 disabled={isBusy}
+                                onClick={() => {
+                                  const rawHashes = Array.isArray(iss.details?.hashes) ? iss.details.hashes : [];
+                                  const occs =
+                                    rawHashes.length >= 2
+                                      ? rawHashes.map((entry, idx) => ({
+                                          record_id: entry.record_id,
+                                          row_number: entry.row_number ?? null,
+                                          preview: entry.audio_path || entry.record_id,
+                                          is_first: idx === 0,
+                                        }))
+                                      : [
+                                          {
+                                            record_id: iss.matched_record_id || `${iss.record_id}_orig`,
+                                            row_number: iss.details?.matched_row_number ?? null,
+                                            preview:
+                                              iss.matched_audio_path || iss.matched_record_id || 'Original Audio',
+                                            is_first: true,
+                                          },
+                                          {
+                                            record_id: iss.record_id,
+                                            row_number: iss.row_number ?? null,
+                                            preview: iss.audio_path || iss.record_id || 'Duplicate Audio',
+                                            is_first: false,
+                                          },
+                                        ];
+                                  setKeepOneModal({
+                                    suggestionId: sugg.id,
+                                    occurrences: occs,
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1 rounded-xl border border-sky-200 bg-white hover:bg-[#EAF6FF] px-3 py-1.5 text-xs font-semibold text-sky-800"
+                              >
+                                Keep One
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
                                 onClick={() =>
                                   handleDecide(sugg.id, 'approved', {
                                     selectedAction: 'keep_original_delete_copy',
@@ -1233,6 +1286,23 @@ export default function AudioAnalysisDashboardPage() {
             </div>
           </div>
         )}
+
+        <KeepOneOccurrenceModal
+          isOpen={Boolean(keepOneModal)}
+          occurrences={keepOneModal?.occurrences || []}
+          title="Keep One Duplicate Audio"
+          description="Choose which audio recording occurrence to retain in the cleaned export. Unselected occurrences will be removed on Apply; original uploads remain unchanged."
+          busy={busySuggestionId === keepOneModal?.suggestionId}
+          onCancel={() => setKeepOneModal(null)}
+          onConfirm={(chosen) =>
+            handleDecide(keepOneModal.suggestionId, 'approved', {
+              selectedAction: 'keep_one',
+              confirmDestructive: true,
+              retainedRecordId: chosen.record_id,
+              retainedRowNumber: chosen.row_number ?? null,
+            })
+          }
+        />
       </PageTransition>
     </DashboardLayout>
   );

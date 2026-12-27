@@ -175,6 +175,8 @@ class ImageCorrectionDecisionRequest(BaseModel):
     decision: Literal["approved", "rejected"]
     selected_action: Optional[str] = Field(default=None, max_length=64)
     edited_value: Optional[str] = None
+    retained_record_id: Optional[str] = Field(default=None, max_length=128)
+    retained_row_number: Optional[int] = Field(default=None, ge=1)
     confirm_destructive: bool = False
     notes: Optional[str] = Field(default=None, max_length=1000)
 

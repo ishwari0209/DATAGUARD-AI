@@ -10,6 +10,7 @@ import {
   FileText,
   Image as ImageIcon,
   Layers,
+  MessageSquare,
   Plus,
   Search,
   Trash2,
@@ -21,6 +22,7 @@ import ConfirmModal from '../components/common/ConfirmModal';
 import { PageTransition, TableSkeleton } from '../components/common/MotionPrimitives';
 import { deleteDataset, listUnifiedDatasets } from '../services/datasetService';
 import { deleteAudioDataset } from '../services/audioDatasetService';
+import { deleteConversationDataset } from '../services/conversationDatasetService';
 import { deleteImageDataset } from '../services/imageDatasetService';
 import { deleteTextDataset } from '../services/textDatasetService';
 import { extractApiError } from '../services/api';
@@ -45,6 +47,7 @@ export default function DatasetsPage() {
     image_count: 0,
     audio_count: 0,
     multimodal_count: 0,
+    conversational_count: 0,
   });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -108,6 +111,8 @@ export default function DatasetsPage() {
     try {
       if (deleteTarget.dataset_type === 'text') {
         await deleteTextDataset(deleteTarget.id);
+      } else if (deleteTarget.dataset_type === 'conversational') {
+        await deleteConversationDataset(deleteTarget.id);
       } else if (
         deleteTarget.dataset_type === 'audio' ||
         deleteTarget.preview_path?.startsWith('/audio-datasets/')
@@ -160,6 +165,7 @@ export default function DatasetsPage() {
               { id: 'image', label: `Image (${stats.image_count ?? 0})` },
               { id: 'audio', label: `Audio (${stats.audio_count ?? 0})` },
               { id: 'multimodal', label: `Multimodal (${stats.multimodal_count ?? 0})` },
+              { id: 'conversational', label: `Conversational (${stats.conversational_count ?? 0})` },
             ].map((tab) => (
               <button
                 key={tab.id}
@@ -276,7 +282,10 @@ export default function DatasetsPage() {
                     const isImage = ds.dataset_type === 'image';
                     const isAudio = ds.dataset_type === 'audio';
                     const isMultimodal = ds.dataset_type === 'multimodal';
-                    const Icon = isAudio
+                    const isConversational = ds.dataset_type === 'conversational';
+                    const Icon = isConversational
+                      ? MessageSquare
+                      : isAudio
                       ? Volume2
                       : isImage
                       ? ImageIcon
@@ -285,7 +294,9 @@ export default function DatasetsPage() {
                       : isText
                       ? FileText
                       : FileSpreadsheet;
-                    const iconTone = isAudio
+                    const iconTone = isConversational
+                      ? 'bg-cyan-50 text-cyan-700'
+                      : isAudio
                       ? 'bg-amber-50 text-amber-600'
                       : isImage
                       ? 'bg-emerald-50 text-emerald-600'
@@ -294,7 +305,9 @@ export default function DatasetsPage() {
                       : isText
                       ? 'bg-indigo-50 text-indigo-600'
                       : 'bg-[#EAF6FF] text-sky-600';
-                    const badgeTone = isAudio
+                    const badgeTone = isConversational
+                      ? 'bg-cyan-50 text-cyan-800'
+                      : isAudio
                       ? 'bg-amber-50 text-amber-800'
                       : isImage
                       ? 'bg-emerald-50 text-emerald-700'

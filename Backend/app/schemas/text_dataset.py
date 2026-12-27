@@ -176,9 +176,13 @@ class TextCorrectionDecisionRequest(BaseModel):
             "fill_missing_text",
             "keep_original_delete_copy",
             "keep_both",
+            "keep_one",
+            "delete_copies",
             "delete_both",
         ]
     ] = None
+    retained_record_id: Optional[str] = Field(default=None, max_length=128)
+    retained_row_number: Optional[int] = Field(default=None, ge=1)
     confirm_destructive: bool = False
     edited_text: Optional[str] = None
     notes: Optional[str] = Field(default=None, max_length=1000)

@@ -33,6 +33,15 @@ from app.services.audio_preprocessing import (
     PREFERRED_TRANSCRIPT_COLUMNS,
     detect_audio_columns,
 )
+from app.services.conversation_preprocessing import (
+    CONVERSATION_ID_HINTS,
+    MESSAGE_HINTS,
+    SPEAKER_ROLE_HINTS,
+    TIMESTAMP_HINTS,
+    TURN_NUMBER_HINTS,
+    detect_conversation_columns,
+    preprocess_conversation_bytes,
+)
 from app.services.audio_url_service import (
     SUPPORTED_AUDIO_EXTENSIONS,
     detect_audio_signature,
@@ -79,6 +88,7 @@ TEXT_SUPPORTED_EXTENSIONS = {"txt", "csv", "json", "jsonl"}
 IMAGE_SUPPORTED_EXTENSIONS = {*SUPPORTED_IMAGE_EXTENSIONS, "zip", "bundle", "csv", "xlsx", "xls", "json", "jsonl"}
 AUDIO_SUPPORTED_EXTENSIONS = {*SUPPORTED_AUDIO_EXTENSIONS, "zip", "bundle", "csv", "xlsx", "xls", "json", "jsonl"}
 MULTIMODAL_SUPPORTED_EXTENSIONS = {"zip", "bundle", "csv", "xlsx", "xls", "json", "jsonl"}
+CONVERSATIONAL_SUPPORTED_EXTENSIONS = {"csv", "xlsx", "json", "jsonl"}
 
 VIDEO_EXTENSIONS = {"mp4", "avi", "mov", "mkv", "webm", "wmv", "flv"}
 
@@ -357,6 +367,16 @@ MULTIMODAL_PIPELINE_AGENTS = [
     "Tabular Duplicate & Metadata Agents",
     "Image & Multimodal Correction Agent",
     "Multimodal Supervisor Agent",
+]
+
+CONVERSATIONAL_PIPELINE_AGENTS = [
+    "Missing Text Agent (Reused)",
+    "Duplicate Text Agent (Reused)",
+    "Text Noise Agent (Reused)",
+    "Spelling & Grammar Agent (Reused)",
+    "Conversation Structure Agent",
+    "Conversation Consistency Agent",
+    "Conversational Supervisor Agent",
 ]
 
 
@@ -1396,6 +1416,112 @@ def _probe_image_bytes(img_bytes: bytes) -> Dict[str, Any]:
         return {"readable": False, "error": str(exc)}
 
 
+def _classify_conversational_dataset(
+    *,
+    display_name: str,
+    ext: str,
+    file_size: int,
+    columns: List[str],
+    rows: List[Dict[str, Any]],
+    fallback_supported: List[str],
+) -> Optional[DatasetClassificationResult]:
+    """Detect conversational multi-turn datasets (CSV, XLSX, JSON, JSONL) using dialogue column/value cues."""
+    if not columns or not rows:
+        return None
+
+    def _norm(c: str) -> str:
+        return c.strip().lower().replace("-", "_").replace(" ", "_")
+
+    norm_cols = [_norm(c) for c in columns]
+    if any(nc in TABULAR_HINT_COLUMNS for nc in norm_cols):
+        # Financial/tabular transaction sheets with price/amount/quantity should not be auto-tagged conversational
+        if sum(1 for nc in norm_cols if nc in TABULAR_HINT_COLUMNS) >= 2:
+            return None
+
+    mapping = detect_conversation_columns(columns)
+    conv_col = mapping["conversation_column"]
+    turn_col = mapping["turn_column"]
+    speaker_col = mapping["speaker_column"]
+    msg_col = mapping["message_column"]
+    ts_col = mapping["timestamp_column"]
+
+    conv_hit = bool(conv_col and (_norm(conv_col) in CONVERSATION_ID_HINTS or "conv" in _norm(conv_col) or "session" in _norm(conv_col) or "chat" in _norm(conv_col)))
+    turn_hit = bool(turn_col and (_norm(turn_col) in TURN_NUMBER_HINTS or "turn" in _norm(turn_col) or "seq" in _norm(turn_col)))
+    speaker_hit = bool(speaker_col and (_norm(speaker_col) in SPEAKER_ROLE_HINTS or "speaker" in _norm(speaker_col) or "role" in _norm(speaker_col)))
+    msg_hit = bool(msg_col and (_norm(msg_col) in MESSAGE_HINTS or any(h in _norm(msg_col) for h in ("message", "utterance", "content", "prompt", "response"))))
+    ts_hit = bool(ts_col and (_norm(ts_col) in TIMESTAMP_HINTS or "time" in _norm(ts_col) or "date" in _norm(ts_col)))
+
+    signal_score = sum(1 for flag in (conv_hit, turn_hit, speaker_hit) if flag)
+    if not (msg_hit and signal_score >= 2):
+        return None
+
+    distinct_convs = {
+        str(r.get(conv_col)).strip()
+        for r in rows
+        if conv_col and r.get(conv_col) not in (None, "")
+    }
+    distinct_speakers = {
+        str(r.get(speaker_col)).strip().lower()
+        for r in rows
+        if speaker_col and r.get(speaker_col) not in (None, "")
+    }
+    confidence = round(
+        min(0.98, 0.85 + 0.04 * signal_score + (0.02 if ts_hit else 0.0)),
+        2,
+    )
+    supported = []
+    for t in ["conversational", *fallback_supported]:
+        if t not in supported:
+            supported.append(t)
+
+    reason_parts = [
+        f"message column '{msg_col}'",
+    ]
+    if conv_col:
+        reason_parts.append(f"conversation ID '{conv_col}' ({len(distinct_convs)} sampled conversation(s))")
+    if turn_col:
+        reason_parts.append(f"turn sequence '{turn_col}'")
+    if speaker_col:
+        reason_parts.append(f"speaker role '{speaker_col}' ({len(distinct_speakers)} sampled role(s))")
+    if ts_col:
+        reason_parts.append(f"timestamp '{ts_col}'")
+
+    return DatasetClassificationResult(
+        filename=display_name,
+        file_type=ext,
+        file_size=file_size,
+        detected_type="conversational",
+        confidence=confidence,
+        is_ambiguous=False,
+        is_mixed=False,
+        classification_reason=(
+            f"{ext.upper()} multi-turn conversational dataset detected with "
+            + ", ".join(reason_parts)
+            + "."
+        ),
+        supported_types=supported,
+        recommended_text_column=msg_col,
+        recommended_label_column=speaker_col,
+        available_columns=columns,
+        signals={
+            "total_sampled_records": len(rows),
+            "sampled_conversations": len(distinct_convs),
+            "sampled_speakers": sorted(distinct_speakers)[:15],
+            "conversation_schema": {
+                "conversation_column": conv_col,
+                "turn_column": turn_col,
+                "speaker_column": speaker_col,
+                "message_column": msg_col,
+                "timestamp_column": ts_col,
+            },
+        },
+        sample_preview=[
+            {k: (None if v is None else str(v)[:180]) for k, v in r.items()}
+            for r in rows[:8]
+        ],
+    )
+
+
 def _classify_single_image(display_name: str, ext: str, content: bytes) -> DatasetClassificationResult:
     probe = _probe_image_bytes(content)
     if probe.get("readable"):
@@ -2196,7 +2322,7 @@ def classify_dataset_bytes(
                     "Plain-text (.txt) file appears to contain uniformly delimited multi-column rows. "
                     "Confirm Text pipeline or upload as CSV if Tabular modeling is intended."
                 ),
-                supported_types=["text"],
+                supported_types=["text", "conversational"] if len(prep.available_columns) >= 2 else ["text"],
                 recommended_text_column="text",
                 available_columns=["text"],
                 signals={
@@ -2240,6 +2366,24 @@ def classify_dataset_bytes(
             sample_payload = content[: cut + 1] if cut > 0 else content[:1048576]
         else:
             sample_payload = content
+        if ext in {"json", "jsonl"}:
+            # Handle nested conversation payloads as well as flat rows
+            try:
+                conv_prep = preprocess_conversation_bytes(raw_bytes=sample_payload, file_type=ext)
+                conv_cols = conv_prep.available_columns
+                conv_rows = [r.raw_record for r in conv_prep.records[:200]]
+                conv_cls = _classify_conversational_dataset(
+                    display_name=display_name,
+                    ext=ext,
+                    file_size=len(content),
+                    columns=conv_cols,
+                    rows=conv_rows,
+                    fallback_supported=["text"],
+                )
+                if conv_cls is not None:
+                    return conv_cls
+            except Exception:
+                pass
         prep = preprocess_text_bytes(raw_bytes=sample_payload, file_type=ext)
         sample_dicts = [rec.raw_record for rec in prep.records[:200] if rec.raw_record]
         audio_url_cls = _classify_url_audio_dataset(
@@ -2262,6 +2406,17 @@ def classify_dataset_bytes(
         )
         if url_cls is not None:
             return url_cls
+
+        conv_cls = _classify_conversational_dataset(
+            display_name=display_name,
+            ext=ext,
+            file_size=len(content),
+            columns=prep.available_columns,
+            rows=sample_dicts,
+            fallback_supported=["text"],
+        )
+        if conv_cls is not None:
+            return conv_cls
 
         col_profiles = [
             _profile_column_values(col, [d.get(col) for d in sample_dicts])
@@ -2294,7 +2449,7 @@ def classify_dataset_bytes(
                     f"{ext.upper()} records contain primarily numeric/structured keys ({len(numeric_cols)} numeric) "
                     "and minimal prose text. Confirm Text Structure/Detection analysis if you want to inspect these JSON records."
                 ),
-                supported_types=["text"],
+                supported_types=["text", "conversational"] if len(prep.available_columns) >= 2 else ["text"],
                 recommended_text_column=prep.selected_text_column,
                 recommended_label_column=prep.selected_label_column,
                 available_columns=prep.available_columns,
@@ -2326,7 +2481,7 @@ def classify_dataset_bytes(
                 f"{ext.upper()} document collection ({len(prep.records)} parsed records, "
                 f"primary text field '{prep.selected_text_column}', avg {avg_text_words} words/record){mal_note}."
             ),
-            supported_types=["text"],
+            supported_types=["text", "conversational"] if len(prep.available_columns) >= 2 else ["text"],
             recommended_text_column=prep.selected_text_column,
             recommended_label_column=prep.selected_label_column,
             available_columns=prep.available_columns,
@@ -2379,6 +2534,17 @@ def classify_dataset_bytes(
         )
         if url_cls is not None:
             return url_cls
+        if ext == "xlsx":
+            conv_cls = _classify_conversational_dataset(
+                display_name=display_name,
+                ext=ext,
+                file_size=len(content),
+                columns=cols,
+                rows=rows,
+                fallback_supported=["tabular"],
+            )
+            if conv_cls is not None:
+                return conv_cls
         verdict = _classify_dataframe_columns(cols, rows, file_type=ext)
         return DatasetClassificationResult(
             filename=display_name,
@@ -2389,7 +2555,7 @@ def classify_dataset_bytes(
             is_ambiguous=verdict["is_ambiguous"],
             is_mixed=verdict["is_mixed"],
             classification_reason=verdict["classification_reason"],
-            supported_types=["tabular"],
+            supported_types=["tabular", "conversational"] if (ext == "xlsx" and len(cols) >= 2) else ["tabular"],
             recommended_text_column=verdict["recommended_text_column"],
             recommended_label_column=verdict["recommended_label_column"],
             available_columns=cols,
@@ -2446,6 +2612,22 @@ def classify_dataset_bytes(
         )
         return url_cls
 
+    conv_cls = _classify_conversational_dataset(
+        display_name=display_name,
+        ext="csv",
+        file_size=len(content),
+        columns=cols,
+        rows=rows,
+        fallback_supported=["tabular", "text"],
+    )
+    if conv_cls is not None:
+        logger.info(
+            "classify_dataset_bytes Conversational dataset: filename=%s ext=csv msg_col=%s",
+            display_name,
+            conv_cls.recommended_text_column,
+        )
+        return conv_cls
+
     verdict = _classify_dataframe_columns(cols, rows, file_type="csv")
     logger.info(
         "classify_dataset_bytes completed: filename=%s ext=%s size=%d detected_type=%s elapsed_ms=%.1f",
@@ -2464,7 +2646,7 @@ def classify_dataset_bytes(
         is_ambiguous=verdict["is_ambiguous"],
         is_mixed=verdict["is_mixed"],
         classification_reason=verdict["classification_reason"],
-        supported_types=["tabular", "text"],
+        supported_types=["tabular", "text", "conversational"] if len(cols) >= 2 else ["tabular", "text"],
         recommended_text_column=verdict["recommended_text_column"],
         recommended_label_column=verdict["recommended_label_column"],
         available_columns=cols,

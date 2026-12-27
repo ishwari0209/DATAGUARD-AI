@@ -348,14 +348,23 @@ _DELETE_SINGLE_ACTIONS = {
     "delete_row",
     "remove_empty_record",
     "keep_original_delete_copy",
+    "delete_copies",
     "remove_duplicate_record",
 }
 _MISSING_TEXT_ACTIONS = {"delete_row", "fill_missing_text"}
-_DUPLICATE_TEXT_ACTIONS = {"keep_original_delete_copy", "keep_both", "delete_both"}
+_DUPLICATE_TEXT_ACTIONS = {
+    "keep_original_delete_copy",
+    "delete_copies",
+    "keep_one",
+    "keep_both",
+    "delete_both",
+}
 _ACTION_LABELS = {
     "delete_row": "[row deleted]",
     "remove_empty_record": "[row deleted]",
     "keep_original_delete_copy": "[duplicate copy removed, original preserved]",
+    "delete_copies": "[duplicate copy removed, original preserved]",
+    "keep_one": "[selected occurrence retained, duplicate copy removed]",
     "remove_duplicate_record": "[duplicate copy removed, original preserved]",
     "delete_both": "[both matched records deleted]",
     "keep_both": "[both records preserved unchanged]",
@@ -371,6 +380,8 @@ def decide_text_suggestion(
     db: Session,
     selected_action: Optional[str] = None,
     confirm_destructive: bool = False,
+    retained_record_id: Optional[str] = None,
+    retained_row_number: Optional[int] = None,
 ) -> TextCorrectionSuggestion:
     """Approve or reject an individual TextCorrectionSuggestion with action selection & audit logging."""
     if suggestion.status == "applied":
@@ -420,7 +431,7 @@ def decide_text_suggestion(
 
     if decision == "approved":
         suggestion.recommended_action = effective_action
-        if effective_action in ("delete_row", "keep_original_delete_copy", "keep_both", "delete_both"):
+        if effective_action in ("delete_row", "keep_original_delete_copy", "delete_copies", "keep_one", "keep_both", "delete_both"):
             suggestion.edited_text = None
         elif edited_text is not None:
             suggestion.edited_text = edited_text
@@ -444,6 +455,21 @@ def decide_text_suggestion(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Cannot delete both records cleanly because original row references are missing.",
             )
+    elif effective_action == "keep_one":
+        keep_copy = (
+            (retained_row_number is not None and suggestion.row_number == retained_row_number)
+            or (retained_record_id is not None and retained_record_id == suggestion.record_id)
+        )
+        if keep_copy:
+            ev["retained_record_id"] = suggestion.record_id
+            ev["retained_row_number"] = suggestion.row_number
+            affected_records = [suggestion.matched_record_id] if suggestion.matched_record_id else []
+            affected_rows = [int(anchor_row)] if anchor_row is not None else []
+        else:
+            ev["retained_record_id"] = suggestion.matched_record_id
+            ev["retained_row_number"] = int(anchor_row) if anchor_row is not None else None
+            affected_records = [suggestion.record_id]
+            affected_rows = [int(suggestion.row_number)] if suggestion.row_number is not None else []
     elif effective_action in _DELETE_SINGLE_ACTIONS:
         affected_records = [suggestion.record_id]
         affected_rows = [int(suggestion.row_number)] if suggestion.row_number is not None else []
@@ -686,16 +712,21 @@ def _materialize_cleaned_text_dataset(
                 )
             continue
 
-        if act in _DELETE_SINGLE_ACTIONS:
-            if rnum is None:
+        if act in _DELETE_SINGLE_ACTIONS or act == "keep_one":
+            target_rows = (
+                [int(rn) for rn in (ev.get("affected_row_numbers") or []) if rn is not None]
+                if act == "keep_one"
+                else ([int(rnum)] if rnum is not None else [])
+            )
+            if not target_rows:
                 continue
-            r_int = int(rnum)
-            drop_rows.add(r_int)
+            for target_rn in target_rows:
+                drop_rows.add(target_rn)
             changes_summary.append(
                 {
                     "suggestion_id": s["id"],
                     "record_id": s["record_id"],
-                    "row_number": r_int,
+                    "row_number": target_rows[0],
                     "field_name": s.get("field_name"),
                     "action": act,
                     "before": s.get("original_text"),

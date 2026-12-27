@@ -42,6 +42,13 @@ const CANDIDATE_PIPELINES = {
     'Tabular Metadata Agents',
     'Multimodal Supervisor Agent',
   ],
+  conversational: [
+    'Missing Text Agent (Reused)',
+    'Duplicate Text Agent (Reused)',
+    'Conversation Structure Agent',
+    'Conversation Consistency Agent',
+    'Conversational Supervisor Agent',
+  ],
 };
 
 function makeClassification({
@@ -248,5 +255,37 @@ describe('DatasetClassifyPage conditional single-pipeline display', () => {
     expect(screen.getByText('Audio Data Quality Pipeline')).toBeInTheDocument();
     expect(screen.queryByText('Multimodal Data Quality Pipeline')).not.toBeInTheDocument();
     expect(screen.getByText('Manual Selection')).toBeInTheDocument();
+  });
+});
+
+describe('DatasetClassifyPage conversational pipeline display', () => {
+  it('shows ONLY Conversational Data Quality Pipeline when detected type is conversational', async () => {
+    mockGetStatus.mockResolvedValue({
+      ...makeClassification({
+        detectedType: 'conversational',
+        supportedTypes: ['conversational', 'tabular', 'text'],
+        filename: 'chats.csv',
+        signals: {
+          conversation_schema: {
+            conversation_column: 'conversation_id',
+            turn_column: 'turn_number',
+            speaker_column: 'speaker_role',
+            message_column: 'message',
+            timestamp_column: 'timestamp',
+          },
+        },
+      }),
+      available_columns: ['conversation_id', 'turn_number', 'speaker_role', 'message', 'timestamp'],
+    });
+
+    renderClassifyPage();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pipeline-card-conversational')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Conversational Data Quality Pipeline')).toBeInTheDocument();
+    expect(screen.queryByText('Text Data Quality Pipeline')).not.toBeInTheDocument();
+    expect(screen.getByText('Conversation Structure Agent')).toBeInTheDocument();
+    expect(screen.getByText(/Configure Conversational Schema Mapping/i)).toBeInTheDocument();
   });
 });

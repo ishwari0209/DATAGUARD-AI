@@ -11,6 +11,7 @@ import {
   FileSpreadsheet,
   FileText,
   Layers,
+  MessageSquare,
   Play,
   SearchCheck,
   ShieldAlert,
@@ -160,6 +161,20 @@ const AGENT_DIRECTORY = [
     icon: ShieldCheck,
     tech: 'LangGraph StateGraph',
   },
+  {
+    name: 'Conversation Structure & Consistency Agents',
+    pipeline: 'Conversational',
+    role: 'Detects missing conversation IDs, turn sequence gaps, duplicate turns, invalid speaker roles, and timestamp ordering errors.',
+    icon: MessageSquare,
+    tech: 'Dialogue Schema & Chronology Rules',
+  },
+  {
+    name: 'Conversational Supervisor Agent',
+    pipeline: 'Conversational',
+    role: 'Reuses Text Quality Agents and coordinates Conversation Agents via LangGraph with before-and-after DQS.',
+    icon: ShieldCheck,
+    tech: 'LangGraph StateGraph',
+  },
 ];
 
 export default function AnalysisHubPage({ mode = 'analysis' }) {
@@ -264,6 +279,8 @@ export default function AnalysisHubPage({ mode = 'analysis' }) {
                         className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
                           agent.pipeline === 'Image'
                             ? 'bg-emerald-50 text-emerald-700'
+                            : agent.pipeline === 'Conversational'
+                            ? 'bg-cyan-50 text-cyan-800'
                             : agent.pipeline === 'Multimodal'
                             ? 'bg-violet-50 text-violet-700'
                             : agent.pipeline === 'Text'
@@ -336,8 +353,10 @@ export default function AnalysisHubPage({ mode = 'analysis' }) {
                   </div>
                   <Link
                     to={
-                      ds.preview_path ||
-                      (ds.dataset_type === 'audio'
+                        ds.preview_path ||
+                        (ds.dataset_type === 'conversational'
+                          ? `/conversation-datasets/${ds.id}`
+                          : ds.dataset_type === 'audio'
                         ? `/audio-datasets/${ds.id}`
                         : ds.dataset_type === 'image' || ds.dataset_type === 'multimodal'
                         ? `/image-datasets/${ds.id}`

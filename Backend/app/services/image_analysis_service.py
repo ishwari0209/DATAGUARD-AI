@@ -67,7 +67,7 @@ from app.utils.validators import DatasetValidationError, sanitize_display_filena
 logger = logging.getLogger(__name__)
 _IMG_PROGRESS_LOCK = threading.Lock()
 
-_DELETE_ACTIONS = {"remove_row", "keep_original_delete_copy"}
+_DELETE_ACTIONS = {"remove_row", "keep_original_delete_copy", "delete_copies"}
 _RESTRICTED_MANUAL_TYPES = {
     "near_image_duplicate",
     "image_label_conflict",
@@ -422,6 +422,8 @@ def decide_image_suggestion(
     confirm_destructive: bool,
     notes: Optional[str],
     db: Session,
+    retained_record_id: Optional[str] = None,
+    retained_row_number: Optional[int] = None,
 ) -> ImageCorrectionSuggestion:
     if suggestion.status == "applied":
         raise HTTPException(
@@ -477,6 +479,10 @@ def decide_image_suggestion(
     suggestion.status = decision
     ev = dict(suggestion.evidence or {})
     ev["selected_action"] = effective_action
+    if effective_action == "keep_one":
+        ev["retained_record_id"] = retained_record_id or suggestion.matched_record_id
+        if retained_row_number is not None:
+            ev["retained_row_number"] = retained_row_number
     suggestion.evidence = ev
 
     after_val = (
@@ -712,6 +718,29 @@ def _materialize_and_evaluate_cleaned_zip(
                     "action": act,
                     "before": s.get("image_path") or s.get("original_value"),
                     "after": "[both records removed]",
+                }
+            )
+            continue
+
+        if act == "keep_one":
+            ev = dict(s.get("evidence") or {})
+            retained_rec = ev.get("retained_record_id")
+            retained_rn = ev.get("retained_row_number")
+            anchor_rn = row_by_rec_id.get(s.get("matched_record_id") or "")
+            keep_copy = (retained_rn is not None and rnum == retained_rn) or (
+                retained_rec is not None and retained_rec == s.get("record_id")
+            )
+            drop_rn = anchor_rn if keep_copy else rnum
+            if drop_rn is not None:
+                drop_rows.add(int(drop_rn))
+            changes_summary.append(
+                {
+                    "suggestion_id": s["id"],
+                    "record_id": s["record_id"],
+                    "row_number": drop_rn,
+                    "action": act,
+                    "before": s.get("image_path") or s.get("original_value"),
+                    "after": f"[retained selected occurrence; removed row {drop_rn}]",
                 }
             )
             continue

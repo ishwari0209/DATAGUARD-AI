@@ -34,6 +34,11 @@ from app.models.audio_dataset import (
     AudioCorrectionSuggestion,
     AudioDataset,
 )
+from app.models.conversation_dataset import (
+    ConversationAnalysisRun,
+    ConversationCorrectionSuggestion,
+    ConversationDataset,
+)
 from app.models.dataset import Dataset
 from app.models.image_dataset import (
     ImageAnalysisRun,
@@ -63,6 +68,8 @@ from app.services.classification_service import (
 from app.services.dataset_classifier import (
     AUDIO_PIPELINE_AGENTS,
     AUDIO_SUPPORTED_EXTENSIONS,
+    CONVERSATIONAL_PIPELINE_AGENTS,
+    CONVERSATIONAL_SUPPORTED_EXTENSIONS,
     IMAGE_PIPELINE_AGENTS,
     IMAGE_SUPPORTED_EXTENSIONS,
     MULTIMODAL_PIPELINE_AGENTS,
@@ -73,15 +80,18 @@ from app.services.dataset_classifier import (
     TEXT_SUPPORTED_EXTENSIONS,
     validate_unified_upload_only,
 )
+from app.services.conversation_preprocessing import preprocess_conversation_bytes
 from app.services.audio_analysis_service import persist_audio_records
 from app.services.audio_preprocessing import ingest_audio_bundle
 from app.services.file_service import (
     delete_audio_bundle,
+    delete_conversation_file,
     delete_image_bundle,
     delete_pending_raw_bytes,
     delete_stored_file,
     delete_text_file,
     resolve_pending_raw_path,
+    save_conversation_file,
     save_pending_raw_bytes,
     save_text_file,
     save_validated_file,
@@ -126,6 +136,7 @@ def _to_classification_response(
             "image": IMAGE_PIPELINE_AGENTS,
             "audio": AUDIO_PIPELINE_AGENTS,
             "multimodal": MULTIMODAL_PIPELINE_AGENTS,
+            "conversational": CONVERSATIONAL_PIPELINE_AGENTS,
         },
         error_message=record.error_message,
         started_at=record.started_at,
@@ -647,8 +658,8 @@ def confirm_dataset_classification(
             ),
         )
 
-    # Support single-metadata-file ZIP confirmation into Tabular or Text cleanly
-    if file_type in {"zip", "bundle"} and confirmed in {"tabular", "text"}:
+    # Support single-metadata-file ZIP confirmation into Tabular, Text, or Conversational cleanly
+    if file_type in {"zip", "bundle"} and confirmed in {"tabular", "text", "conversational"}:
         manifest = inspect_zip_manifest(content)
         if len(manifest["metadata_entries"]) == 1 and not manifest["image_entries"]:
             inner_name = manifest["metadata_entries"][0]
@@ -656,6 +667,96 @@ def confirm_dataset_classification(
                 content = zf.read(inner_name)
             file_type = Path(inner_name).suffix.lower().lstrip(".")
             final_name = Path(inner_name).name
+
+    if confirmed == "conversational":
+        if file_type not in CONVERSATIONAL_SUPPORTED_EXTENSIONS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Format '.{file_type}' cannot be processed by the Conversational pipeline. Supported: CSV, XLSX, JSON, JSONL.",
+            )
+        schema_sig = dict((record.signals or {}).get("conversation_schema") or {})
+        conv_col = (
+            payload.selected_conversation_column
+            if payload.selected_conversation_column is not None
+            else schema_sig.get("conversation_column")
+        )
+        turn_col = (
+            payload.selected_turn_column
+            if payload.selected_turn_column is not None
+            else schema_sig.get("turn_column")
+        )
+        speaker_col = (
+            payload.selected_speaker_column
+            if payload.selected_speaker_column is not None
+            else schema_sig.get("speaker_column") or record.recommended_label_column
+        )
+        msg_col = (
+            payload.selected_text_column
+            or schema_sig.get("message_column")
+            or record.recommended_text_column
+        )
+        ts_col = (
+            payload.selected_timestamp_column
+            if payload.selected_timestamp_column is not None
+            else schema_sig.get("timestamp_column")
+        )
+        preprocessed_conv = preprocess_conversation_bytes(
+            raw_bytes=content,
+            file_type=file_type,
+            selected_conversation_column=conv_col,
+            selected_turn_column=turn_col,
+            selected_speaker_column=speaker_col,
+            selected_message_column=msg_col,
+            selected_timestamp_column=ts_col,
+        )
+        stored_filename, _ = save_conversation_file(content=content, file_type=file_type)
+        mime_type = str(record.mime_type or "text/csv")[:128]
+        conv_ds = ConversationDataset(
+            user_id=current_user.id,
+            filename=final_name,
+            stored_filename=stored_filename,
+            file_type=file_type,
+            mime_type=mime_type,
+            file_size=len(content),
+            detected_encoding=preprocessed_conv.detected_encoding[:64],
+            has_bom=preprocessed_conv.has_bom,
+            encoding_issues=preprocessed_conv.encoding_issues,
+            available_columns=preprocessed_conv.available_columns,
+            selected_conversation_column=preprocessed_conv.selected_conversation_column,
+            selected_turn_column=preprocessed_conv.selected_turn_column,
+            selected_speaker_column=preprocessed_conv.selected_speaker_column,
+            selected_message_column=preprocessed_conv.selected_message_column,
+            selected_timestamp_column=preprocessed_conv.selected_timestamp_column,
+            total_records=len(preprocessed_conv.records),
+            total_conversations=preprocessed_conv.conversation_stats.get("total_conversations", 0),
+            empty_messages=preprocessed_conv.conversation_stats.get("empty_messages", 0),
+            malformed_records=len(preprocessed_conv.malformed_records),
+            conversation_stats=preprocessed_conv.conversation_stats,
+        )
+        stored_pending_file = record.stored_raw_filename
+        try:
+            db.add(conv_ds)
+            db.flush()
+            db.delete(record)
+            db.commit()
+            db.refresh(conv_ds)
+        except Exception as exc:
+            db.rollback()
+            delete_conversation_file(stored_filename)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to save conversational dataset metadata.",
+            ) from exc
+
+        delete_pending_raw_bytes(stored_pending_file)
+        return UnifiedConfirmResponse(
+            confirmed_type="conversational",
+            dataset_id=conv_ds.id,
+            filename=conv_ds.filename,
+            preview_path=f"/conversation-datasets/{conv_ds.id}",
+            analysis_launch_path=f"/conversation-datasets/{conv_ds.id}",
+            selected_agents=CONVERSATIONAL_PIPELINE_AGENTS,
+        )
 
     if confirmed == "tabular":
         if file_type not in TABULAR_SUPPORTED_EXTENSIONS:
@@ -776,7 +877,7 @@ def confirm_dataset_classification(
 
 @router.get("/datasets/unified", response_model=UnifiedDatasetListResponse)
 def list_unified_datasets(
-    type_filter: Literal["all", "tabular", "text", "image", "audio", "multimodal"] = Query(default="all"),
+    type_filter: Literal["all", "tabular", "text", "image", "audio", "multimodal", "conversational"] = Query(default="all"),
     search: Optional[str] = Query(default=None, max_length=120),
     date_filter: Literal["all", "today", "7d", "30d"] = Query(default="all"),
     sort_by: Literal["created_at", "filename", "file_size", "record_count"] = Query(
@@ -800,6 +901,7 @@ def list_unified_datasets(
     text_all = db.query(TextDataset).filter(TextDataset.user_id == current_user.id).all()
     img_all = db.query(ImageDataset).filter(ImageDataset.user_id == current_user.id).all()
     aud_all = db.query(AudioDataset).filter(AudioDataset.user_id == current_user.id).all()
+    conv_all = db.query(ConversationDataset).filter(ConversationDataset.user_id == current_user.id).all()
 
     tab_runs = (
         db.query(AnalysisRun)
@@ -845,6 +947,17 @@ def list_unified_datasets(
         if r.audio_dataset_id not in latest_aud_run:
             latest_aud_run[r.audio_dataset_id] = r
 
+    conv_runs = (
+        db.query(ConversationAnalysisRun)
+        .filter(ConversationAnalysisRun.user_id == current_user.id)
+        .order_by(desc(ConversationAnalysisRun.created_at), desc(ConversationAnalysisRun.id))
+        .all()
+    )
+    latest_conv_run = {}
+    for r in conv_runs:
+        if r.conversation_dataset_id not in latest_conv_run:
+            latest_conv_run[r.conversation_dataset_id] = r
+
     tab_corrections_approved = (
         db.query(CorrectionSuggestion)
         .join(AnalysisRun, CorrectionSuggestion.analysis_run_id == AnalysisRun.id)
@@ -881,8 +994,24 @@ def list_unified_datasets(
         )
         .count()
     )
+    conv_corrections_approved = (
+        db.query(ConversationCorrectionSuggestion)
+        .join(
+            ConversationAnalysisRun,
+            ConversationCorrectionSuggestion.conversation_analysis_run_id == ConversationAnalysisRun.id,
+        )
+        .filter(
+            ConversationAnalysisRun.user_id == current_user.id,
+            ConversationCorrectionSuggestion.status.in_(["approved", "applied"]),
+        )
+        .count()
+    )
     corrections_approved = (
-        tab_corrections_approved + text_corrections_approved + img_corrections_approved + aud_corrections_approved
+        tab_corrections_approved
+        + text_corrections_approved
+        + img_corrections_approved
+        + aud_corrections_approved
+        + conv_corrections_approved
     )
 
     items: List[UnifiedDatasetItem] = []
@@ -1077,6 +1206,56 @@ def list_unified_datasets(
                 )
             )
 
+    if type_filter in {"all", "conversational"}:
+        for cds in conv_all:
+            run = latest_conv_run.get(cds.id)
+            run_status = run.status if run else "not_analyzed"
+            quality_summary = {}
+            if run and run.status == "completed":
+                q_eval = (run.summary_report or {}).get("quality_evaluation") or {}
+                active_eval = q_eval.get("after") or q_eval.get("before") or {}
+                score = active_eval.get("overall_score")
+                quality_summary = {
+                    "quality_score": score,
+                    "total_issues": run.total_issues,
+                    "total_conversations": run.total_conversations,
+                    "label": (
+                        f"DQS {score}/100 • {run.total_issues} issues"
+                        if score is not None
+                        else f"{run.total_issues} issues"
+                    ),
+                }
+            elif run:
+                quality_summary = {"label": f"Analysis {run.status}"}
+            else:
+                quality_summary = {
+                    "label": f"{cds.total_conversations} conversation(s) • {cds.total_records} turns",
+                }
+            items.append(
+                UnifiedDatasetItem(
+                    uid=f"conversational-{cds.id}",
+                    id=cds.id,
+                    dataset_type="conversational",
+                    filename=cds.filename,
+                    file_type=cds.file_type,
+                    file_size=cds.file_size,
+                    record_count=cds.total_records,
+                    column_count=len(cds.available_columns or []),
+                    selected_text_column=cds.selected_message_column,
+                    selected_label_column=cds.selected_speaker_column,
+                    analysis_status=run_status,
+                    latest_run_id=run.id if run else None,
+                    quality_summary=quality_summary,
+                    preview_path=f"/conversation-datasets/{cds.id}",
+                    analysis_path=(
+                        f"/conversation-analysis/{run.id}"
+                        if run
+                        else f"/conversation-datasets/{cds.id}"
+                    ),
+                    created_at=cds.created_at,
+                )
+            )
+
     # Search & date filtering
     search_term = search.strip().lower() if search and search.strip() else ""
     filtered: List[UnifiedDatasetItem] = []
@@ -1112,10 +1291,12 @@ def list_unified_datasets(
     analyzed_text = sum(1 for r in latest_text_run.values() if r.status == "completed")
     analyzed_img = sum(1 for r in latest_img_run.values() if r.status == "completed")
     analyzed_aud = sum(1 for r in latest_aud_run.values() if r.status == "completed")
+    analyzed_conv = sum(1 for r in latest_conv_run.values() if r.status == "completed")
     issues_tab = sum(r.total_issues for r in latest_tab_run.values() if r.status == "completed")
     issues_text = sum(r.total_issues for r in latest_text_run.values() if r.status == "completed")
     issues_img = sum(r.total_issues for r in latest_img_run.values() if r.status == "completed")
     issues_aud = sum(r.total_issues for r in latest_aud_run.values() if r.status == "completed")
+    issues_conv = sum(r.total_issues for r in latest_conv_run.values() if r.status == "completed")
 
     img_only_count = sum(1 for ids in img_all if ids.dataset_mode != "multimodal")
     aud_only_count = sum(1 for ads in aud_all if ads.dataset_mode != "multimodal")
@@ -1124,14 +1305,15 @@ def list_unified_datasets(
     )
 
     stats = UnifiedDashboardStats(
-        total_datasets=len(tab_all) + len(text_all) + len(img_all) + len(aud_all),
+        total_datasets=len(tab_all) + len(text_all) + len(img_all) + len(aud_all) + len(conv_all),
         tabular_count=len(tab_all),
         text_count=len(text_all),
         image_count=img_only_count,
         audio_count=aud_only_count,
         multimodal_count=mm_count,
-        datasets_analyzed=analyzed_tab + analyzed_text + analyzed_img + analyzed_aud,
-        issues_detected=issues_tab + issues_text + issues_img + issues_aud,
+        conversational_count=len(conv_all),
+        datasets_analyzed=analyzed_tab + analyzed_text + analyzed_img + analyzed_aud + analyzed_conv,
+        issues_detected=issues_tab + issues_text + issues_img + issues_aud + issues_conv,
         corrections_approved=corrections_approved,
     )
     return UnifiedDatasetListResponse(
@@ -1143,7 +1325,7 @@ def list_unified_datasets(
 
 @router.get("/analysis/unified", response_model=List[UnifiedAnalysisRunItem])
 def list_unified_analyses(
-    type_filter: Literal["all", "tabular", "text", "image", "audio", "multimodal"] = Query(default="all"),
+    type_filter: Literal["all", "tabular", "text", "image", "audio", "multimodal", "conversational"] = Query(default="all"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -1316,6 +1498,46 @@ def list_unified_analyses(
                     results_path=f"/audio-analysis/{arun.id}",
                     created_at=arun.created_at,
                     completed_at=arun.completed_at,
+                )
+            )
+
+    if type_filter in {"all", "conversational"}:
+        conv_rows = (
+            db.query(ConversationAnalysisRun, ConversationDataset.filename, ConversationDataset.file_type)
+            .join(ConversationDataset, ConversationAnalysisRun.conversation_dataset_id == ConversationDataset.id)
+            .filter(ConversationAnalysisRun.user_id == current_user.id)
+            .all()
+        )
+        for crun, fname, ftype in conv_rows:
+            csuggs = (
+                db.query(ConversationCorrectionSuggestion.status)
+                .filter(ConversationCorrectionSuggestion.conversation_analysis_run_id == crun.id)
+                .all()
+            )
+            cpending = sum(1 for (s,) in csuggs if s == "pending")
+            capproved = sum(1 for (s,) in csuggs if s == "approved")
+            capplied = sum(1 for (s,) in csuggs if s == "applied")
+            q_eval = (crun.summary_report or {}).get("quality_evaluation") or {}
+            active_eval = q_eval.get("after") or q_eval.get("before") or {}
+            out.append(
+                UnifiedAnalysisRunItem(
+                    uid=f"conversational-{crun.id}",
+                    run_id=crun.id,
+                    dataset_id=crun.conversation_dataset_id,
+                    dataset_type="conversational",
+                    dataset_filename=fname,
+                    file_type=ftype,
+                    dataset_version=None,
+                    status=crun.status,
+                    overall_score=active_eval.get("overall_score"),
+                    total_issues=crun.total_issues,
+                    affected_rows=crun.total_records,
+                    pending_suggestions=cpending,
+                    approved_suggestions=capproved,
+                    applied_suggestions=capplied,
+                    results_path=f"/conversation-analysis/{crun.id}",
+                    created_at=crun.created_at,
+                    completed_at=crun.completed_at,
                 )
             )
 

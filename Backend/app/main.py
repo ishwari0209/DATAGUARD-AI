@@ -3,7 +3,17 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import analysis, audio_dataset, datasets, image_dataset, text_dataset, unified_datasets, upload, users
+from app.api.routes import (
+    analysis,
+    audio_dataset,
+    conversation_dataset,
+    datasets,
+    image_dataset,
+    text_dataset,
+    unified_datasets,
+    upload,
+    users,
+)
 from app.core.config import get_settings
 from app.database.connection import init_db
 from app.evaluation.routes import router as evaluation_router
@@ -14,6 +24,7 @@ from app.services.classification_service import (
 from app.services.file_service import (
     ensure_audio_upload_directory,
     ensure_cleaned_directory,
+    ensure_conversation_upload_directory,
     ensure_evaluation_directory,
     ensure_image_thumbnail_directory,
     ensure_image_upload_directory,
@@ -34,6 +45,7 @@ async def lifespan(_app: FastAPI):
     ensure_image_upload_directory()
     ensure_image_thumbnail_directory()
     ensure_audio_upload_directory()
+    ensure_conversation_upload_directory()
     ensure_pending_directory()
     ensure_cleaned_directory()
     ensure_evaluation_directory()
@@ -78,4 +90,5 @@ app.include_router(analysis.router, prefix=settings.API_PREFIX)
 app.include_router(text_dataset.router, prefix=settings.API_PREFIX)
 app.include_router(image_dataset.router, prefix=settings.API_PREFIX)
 app.include_router(audio_dataset.router, prefix=settings.API_PREFIX)
+app.include_router(conversation_dataset.router, prefix=settings.API_PREFIX)
 app.include_router(evaluation_router, prefix=settings.API_PREFIX)
