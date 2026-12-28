@@ -24,6 +24,10 @@ class UnifiedUploadClassificationResponse(BaseModel):
     recommended_image_column: Optional[str] = None
     recommended_audio_column: Optional[str] = None
     available_columns: List[str] = Field(default_factory=list)
+    csv_delimiter: Optional[str] = None
+    csv_delimiter_label: Optional[str] = None
+    delimiter_ambiguous: bool = False
+    delimiter_candidates: List[Dict[str, Any]] = Field(default_factory=list)
     signals: Dict[str, Any] = Field(default_factory=dict)
     sample_preview: List[Dict[str, Any]] = Field(default_factory=list)
     candidate_pipelines: Dict[str, List[str]] = Field(default_factory=dict)
@@ -45,7 +49,12 @@ class UnifiedConfirmRequest(BaseModel):
     selected_turn_column: Optional[str] = Field(default=None, max_length=255)
     selected_speaker_column: Optional[str] = Field(default=None, max_length=255)
     selected_timestamp_column: Optional[str] = Field(default=None, max_length=255)
+    selected_delimiter: Optional[str] = Field(default=None, max_length=16)
     dataset_name: Optional[str] = Field(default=None, max_length=255)
+
+
+class UnifiedDelimiterPreviewRequest(BaseModel):
+    delimiter: str = Field(..., min_length=1, max_length=16)
 
 
 class UnifiedConfirmResponse(BaseModel):

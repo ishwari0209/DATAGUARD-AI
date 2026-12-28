@@ -117,6 +117,7 @@ def execute_dataset_classification(
 
             filename = record.filename
             stored_raw_filename = record.stored_raw_filename
+            requested_delim = (record.signals or {}).get("requested_delimiter")
             record.status = "processing"
             record.current_stage = "parsing"
             record.started_at = started_at
@@ -165,7 +166,11 @@ def execute_dataset_classification(
             stage_db.commit()
 
         cls_t0 = time.perf_counter()
-        result = classify_dataset_bytes(raw_filename=filename, content=raw_bytes)
+        result = classify_dataset_bytes(
+            raw_filename=filename,
+            content=raw_bytes,
+            explicit_delimiter=requested_delim,
+        )
         cls_ms = (time.perf_counter() - cls_t0) * 1000.0
         logger.info(
             "classification_decision_ready pending_id=%s detected_type=%s is_ambiguous=%s classify_ms=%.2f",

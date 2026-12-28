@@ -25,6 +25,7 @@ class AudioSignalQualityAgent:
         max_rms_db = float(cfg.get("max_rms_db", -3.0))
         max_noise_floor_db = float(cfg.get("max_noise_floor_db", -25.0))
         min_snr_db = float(cfg.get("min_snr_db", 8.0))
+        min_clarity_score = float(cfg.get("min_clarity_score", 52.0))
         min_duration_seconds = float(cfg.get("min_duration_seconds", 0.15))
         max_duration_seconds = float(cfg.get("max_duration_seconds", 600.0))
 
@@ -35,6 +36,7 @@ class AudioSignalQualityAgent:
             "abnormal_low_volume": 0,
             "abnormal_high_volume": 0,
             "high_background_noise": 0,
+            "low_signal_clarity": 0,
             "distortion_detected": 0,
             "too_short_audio": 0,
             "too_long_audio": 0,
@@ -49,8 +51,15 @@ class AudioSignalQualityAgent:
             sil = rec.silence_pct if rec.silence_pct is not None else qm.get("silence_pct")
             clip = rec.clipping_pct if rec.clipping_pct is not None else qm.get("clipping_pct")
             rms_db = rec.rms_volume_db if rec.rms_volume_db is not None else qm.get("rms_volume_db")
+            loudness_lufs = qm.get("loudness_lufs")
             peak = rec.peak_amplitude if rec.peak_amplitude is not None else qm.get("peak_amplitude")
             noise_db = rec.noise_floor_db if rec.noise_floor_db is not None else qm.get("noise_floor_db")
+            snr_db = qm.get("estimated_snr_db")
+            clarity = qm.get("clarity_score")
+            low_mud_ratio = qm.get("low_mud_ratio")
+            presence_ratio = qm.get("presence_ratio")
+            upper_clarity_ratio = qm.get("upper_clarity_ratio")
+            is_pure_tone = bool(qm.get("is_pure_tone"))
             dur = rec.duration_seconds if rec.duration_seconds is not None else qm.get("duration_seconds")
 
             is_completely_silent = sil is not None and float(sil) >= 99.0
@@ -107,16 +116,20 @@ class AudioSignalQualityAgent:
                         "matched_record_id": None,
                         "matched_audio_path": None,
                         "similarity_score": None,
-                        "suggested_action": "declip_normalize",
+                        "suggested_action": "manual_review",
                         "explanation": (
                             f"Audio '{audio_path}' exhibits peak clipping ({clip_val:.2f}% of samples >= 0.99, "
-                            f"peak={peak}). Headroom attenuation & declipping recommended on cleaned copy."
+                            f"peak={peak}). Lost clipped waveform information cannot reliably be recovered; "
+                            "manual review or audio replacement is recommended."
                         ),
                         "details": {
                             "clipping_pct": clip_val,
                             "peak_amplitude": peak,
                             "threshold_pct": clipping_threshold_pct,
                             "rms_volume_db": rms_db,
+                            "loudness_lufs": loudness_lufs,
+                            "noise_floor_db": noise_db,
+                            "clarity_score": clarity,
                         },
                     }
                 )
@@ -142,14 +155,19 @@ class AudioSignalQualityAgent:
                             "similarity_score": None,
                             "suggested_action": "normalize_volume",
                             "explanation": (
-                                f"Audio '{audio_path}' has abnormally low RMS volume ({rms_val:.1f} dBFS < "
-                                f"{min_rms_db:.1f} dBFS). Safe loudness normalization to -20.0 dBFS recommended."
+                                f"Audio '{audio_path}' has abnormally low loudness ({rms_val:.1f} dBFS < "
+                                f"{min_rms_db:.1f} dBFS). Safe loudness normalization to -20.0 LUFS recommended."
                             ),
                             "details": {
                                 "rms_volume_db": rms_val,
+                                "loudness_lufs": loudness_lufs,
                                 "peak_amplitude": peak,
                                 "min_rms_db": min_rms_db,
+                                "target_lufs": -20.0,
                                 "target_rms_db": -20.0,
+                                "noise_floor_db": noise_db,
+                                "estimated_snr_db": snr_db,
+                                "clarity_score": clarity,
                             },
                         }
                     )
@@ -171,14 +189,19 @@ class AudioSignalQualityAgent:
                             "similarity_score": None,
                             "suggested_action": "normalize_volume",
                             "explanation": (
-                                f"Audio '{audio_path}' has excessively hot RMS level ({rms_val:.1f} dBFS > "
-                                f"{max_rms_db:.1f} dBFS). Headroom normalization to -20.0 dBFS recommended."
+                                f"Audio '{audio_path}' has excessively hot loudness ({rms_val:.1f} dBFS > "
+                                f"{max_rms_db:.1f} dBFS). Safe headroom attenuation to -20.0 LUFS without clipping recommended."
                             ),
                             "details": {
                                 "rms_volume_db": rms_val,
+                                "loudness_lufs": loudness_lufs,
                                 "peak_amplitude": peak,
                                 "max_rms_db": max_rms_db,
+                                "target_lufs": -20.0,
                                 "target_rms_db": -20.0,
+                                "noise_floor_db": noise_db,
+                                "estimated_snr_db": snr_db,
+                                "clarity_score": clarity,
                             },
                         }
                     )
@@ -215,12 +238,61 @@ class AudioSignalQualityAgent:
                             "details": {
                                 "noise_floor_db": nf_val,
                                 "rms_volume_db": rms_val,
+                                "loudness_lufs": loudness_lufs,
                                 "estimated_snr_db": snr_est,
+                                "clarity_score": clarity,
                                 "max_noise_floor_db": max_noise_floor_db,
                                 "min_snr_db": min_snr_db,
                             },
                         }
                     )
+
+            # 4b. Low Signal Clarity (muffled/rumble-heavy or attenuated articulation band; skip pure test tones & fully silent clips)
+            if (
+                clarity is not None
+                and not is_completely_silent
+                and not is_pure_tone
+                and float(clarity) < min_clarity_score
+                and (
+                    (low_mud_ratio is not None and float(low_mud_ratio) >= 0.52)
+                    or (upper_clarity_ratio is not None and float(upper_clarity_ratio) <= 0.14)
+                )
+            ):
+                clarity_val = float(clarity)
+                counts["low_signal_clarity"] += 1
+                issues.append(
+                    {
+                        "agent_name": self.agent_name,
+                        "issue_category": self.issue_category,
+                        "issue_type": "low_signal_clarity",
+                        "severity": "medium",
+                        "record_id": rec.record_id,
+                        "row_number": rec.row_number,
+                        "audio_path": audio_path,
+                        "field_name": None,
+                        "observed_value": f"clarity={clarity_val:.1f}/100 (low_mud={float(low_mud_ratio or 0):.0%})",
+                        "matched_record_id": None,
+                        "matched_audio_path": None,
+                        "similarity_score": None,
+                        "suggested_action": "enhance_clarity",
+                        "explanation": (
+                            f"Audio '{audio_path}' exhibits low signal clarity (score={clarity_val:.1f}/100, "
+                            f"low-frequency mud={float(low_mud_ratio or 0):.0%}, presence={float(presence_ratio or 0):.0%}). "
+                            "Conservative high-pass rumble cleanup and presence enhancement recommended."
+                        ),
+                        "details": {
+                            "clarity_score": clarity_val,
+                            "min_clarity_score": min_clarity_score,
+                            "low_mud_ratio": low_mud_ratio,
+                            "presence_ratio": presence_ratio,
+                            "upper_clarity_ratio": upper_clarity_ratio,
+                            "rms_volume_db": rms_val,
+                            "loudness_lufs": loudness_lufs,
+                            "noise_floor_db": noise_db,
+                            "estimated_snr_db": snr_db,
+                        },
+                    }
+                )
 
             # 5. Severe Distortion Indicator (heavy clipping combined with compressed/hot RMS or elevated noise)
             if (

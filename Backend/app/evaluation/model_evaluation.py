@@ -10,6 +10,7 @@ from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import (
     accuracy_score,
+    confusion_matrix,
     f1_score,
     mean_absolute_error,
     mean_squared_error,
@@ -90,7 +91,8 @@ def _fit_and_score_pipeline(
     X_test_raw: pd.DataFrame,
     y_test: np.ndarray,
     task_type: str,
-) -> Tuple[Dict[str, float], str]:
+    class_labels: Optional[List[Any]] = None,
+) -> Tuple[Dict[str, float], str, Optional[List[List[int]]]]:
     X_tr, X_te, num_cols, cat_cols = _split_and_coerce_features(X_train_raw, X_test_raw)
 
     transformers = []
@@ -133,6 +135,7 @@ def _fit_and_score_pipeline(
     pipe.fit(X_tr, y_train)
     preds = pipe.predict(X_te)
 
+    cm_list: Optional[List[List[int]]] = None
     if task_type == "classification":
         metrics = {
             "accuracy": round(float(accuracy_score(y_test, preds)), 4),
@@ -140,6 +143,9 @@ def _fit_and_score_pipeline(
             "recall": round(float(recall_score(y_test, preds, average="weighted", zero_division=0)), 4),
             "f1_score": round(float(f1_score(y_test, preds, average="weighted", zero_division=0)), 4),
         }
+        labels = class_labels if class_labels else sorted(set(y_test.tolist()) | set(preds.tolist()), key=str)
+        cm = confusion_matrix(y_test, preds, labels=labels)
+        cm_list = [[int(v) for v in row] for row in cm.tolist()]
     else:
         mae = float(mean_absolute_error(y_test, preds))
         mse = float(mean_squared_error(y_test, preds))
@@ -152,30 +158,48 @@ def _fit_and_score_pipeline(
             "r2_score": round(r2, 4),
         }
 
-    return metrics, model_name
+    return metrics, model_name, cm_list
 
 
 def evaluate_downstream_ml(
-    original_df: pd.DataFrame,
+    original_df: Optional[pd.DataFrame],
     cleaned_df: Optional[pd.DataFrame],
     target_column: Optional[str],
     task_type: str = "auto",
     dropped_indices_0based: Optional[Set[int]] = None,
+    dataset_type: str = "tabular",
 ) -> Dict[str, Any]:
     """
     Train and evaluate identical baseline ML pipelines on original vs cleaned datasets
     using identical train/test splits and strict zero-leakage preprocessing.
-    Reports actual measured changes including degradations.
+    Only runs on compatible structured tabular tables with a valid target column.
     """
+    dtype_norm = str(dataset_type or "tabular").strip().lower()
+    if dtype_norm in {"image", "audio"}:
+        return {
+            "available": False,
+            "reason": (
+                f"Downstream tabular ML evaluation is not applicable to raw '{dtype_norm}' datasets "
+                "without structured tabular features and a compatible target representation."
+            ),
+        }
+    if dtype_norm in {"text", "conversational", "multimodal"} and (original_df is None or original_df.empty):
+        return {
+            "available": False,
+            "reason": (
+                f"Downstream structured ML evaluation requires valid structured feature columns "
+                f"and a target column (unavailable for '{dtype_norm}' input)."
+            ),
+        }
     if not target_column:
         return {
             "available": False,
             "reason": "No target column was selected for downstream ML evaluation.",
         }
-    if cleaned_df is None:
+    if original_df is None or original_df.empty or cleaned_df is None:
         return {
             "available": False,
-            "reason": "No cleaned dataset is available to compare against the original dataset.",
+            "reason": "No cleaned structured dataset is available to compare against the original dataset.",
             "target_column": target_column,
         }
 
@@ -236,6 +260,8 @@ def evaluate_downstream_ml(
             "target_column": target_column,
         }
 
+    class_labels: List[str] = []
+    shared_label_vals: Optional[List[str]] = None
     if resolved_task == "classification":
         y_orig_vals = y_orig_all.astype(str).str.strip().to_numpy()
         y_clean_vals = y_clean_all.astype(str).str.strip().to_numpy()
@@ -246,6 +272,8 @@ def evaluate_downstream_ml(
                 "reason": "Classification requires at least 2 distinct target classes.",
                 "target_column": target_column,
             }
+        class_labels = [str(c) for c in sorted(set(y_orig_vals.tolist()) | set(y_clean_vals.tolist()))]
+        shared_label_vals = class_labels
         stratify_arr = y_clean_vals if int(class_counts.min()) >= 2 and len(valid_pairs) >= 15 else None
     else:
         y_orig_num = pd.to_numeric(y_orig_all, errors="coerce")
@@ -289,11 +317,11 @@ def evaluate_downstream_ml(
     y_clean_train = y_clean_vals[train_pos]
     y_clean_test = y_clean_vals[test_pos]
 
-    before_metrics, model_name = _fit_and_score_pipeline(
-        X_orig_train, y_orig_train, X_orig_test, y_orig_test, resolved_task
+    before_metrics, model_name, before_cm = _fit_and_score_pipeline(
+        X_orig_train, y_orig_train, X_orig_test, y_orig_test, resolved_task, shared_label_vals
     )
-    after_metrics, _ = _fit_and_score_pipeline(
-        X_clean_train, y_clean_train, X_clean_test, y_clean_test, resolved_task
+    after_metrics, _, after_cm = _fit_and_score_pipeline(
+        X_clean_train, y_clean_train, X_clean_test, y_clean_test, resolved_task, shared_label_vals
     )
 
     lower_is_better = {"mae", "mse", "rmse"}
@@ -340,8 +368,12 @@ def evaluate_downstream_ml(
         "train_samples": int(len(train_pos)),
         "test_samples": int(len(test_pos)),
         "features_used": feature_cols,
+        "class_labels": class_labels,
         "before_cleaning": before_metrics,
         "after_cleaning": after_metrics,
+        "before_confusion_matrix": before_cm,
+        "after_confusion_matrix": after_cm,
+        "confusion_matrix": after_cm,
         "comparison": comparison,
         "overall_improved": overall_improved,
         "summary": summary,

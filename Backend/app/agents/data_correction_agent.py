@@ -111,18 +111,29 @@ def detect_text_formatting_issues(
     df: pd.DataFrame,
     corrected_cells: Optional[Set[Tuple[Optional[int], Optional[str]]]] = None,
     generate_suggestions: bool = True,
+    col_classifications: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
-    """Detect whitespace/case formatting inconsistencies."""
+    """Detect whitespace/case formatting inconsistencies while strictly preserving identifiers, free-text, and ambiguous columns."""
     findings: List[Dict[str, Any]] = []
     suggestions: List[Dict[str, Any]] = []
     inconsistent_cells = 0
     corrected_set = corrected_cells or set()
+    classifications = col_classifications if col_classifications is not None else classify_all_columns(df)
 
     for col in df.columns:
         series = df[col]
         if not (pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series)):
             continue
         col_name = str(col)
+        cls = classifications.get(col_name, {})
+        sem = cls.get("semantic_type", "Categorical")
+        subtype = cls.get("contact_subtype")
+        if (
+            sem in ("Identifier (ID)", "Date / DateTime", "Numerical", "Boolean", "Free-text")
+            or (sem == "Email / Phone" and subtype == "phone")
+            or bool(cls.get("is_ambiguous"))
+        ):
+            continue
         non_null = series.dropna().astype(str)
         non_empty = non_null[non_null.str.strip() != ""]
         if non_empty.empty or non_empty.str.len().mean() > 60:
@@ -237,17 +248,23 @@ def detect_date_formatting_issues(
     df: pd.DataFrame,
     corrected_cells: Optional[Set[Tuple[Optional[int], Optional[str]]]] = None,
     generate_suggestions: bool = True,
+    col_classifications: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
-    """Detect non-ISO dates and unparseable dates while leaving ambiguous numeric dates untouched."""
+    """Detect non-ISO dates and unparseable dates while leaving ambiguous numeric dates and identifier/code columns untouched."""
     findings: List[Dict[str, Any]] = []
     suggestions: List[Dict[str, Any]] = []
     inconsistent_cells = 0
     corrected_set = corrected_cells or set()
+    classifications = col_classifications if col_classifications is not None else classify_all_columns(df)
 
     for col in df.columns:
         col_name = str(col)
         series = df[col]
         if not (pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series)):
+            continue
+        cls = classifications.get(col_name, {})
+        sem = cls.get("semantic_type", "Categorical")
+        if sem in ("Identifier (ID)", "Email / Phone", "Numerical", "Boolean", "Free-text"):
             continue
         non_empty = series.dropna().astype(str).str.strip()
         non_empty = non_empty[non_empty != ""]
@@ -443,9 +460,12 @@ def detect_negative_rule_violations(
     total_rows = max(1, len(df))
     corrected_set = corrected_cells or set()
     imputed_map = imputed_rows_by_col or {}
+    classifications = classify_all_columns(df)
 
     for col in df.columns:
         col_name = str(col)
+        if classifications.get(col_name, {}).get("semantic_type") == "Identifier (ID)":
+            continue
         if NON_NEGATIVE_COL_HINT.search(col_name) and pd.api.types.is_numeric_dtype(df[col]):
             num_series = pd.to_numeric(df[col], errors="coerce")
             neg_mask = num_series < 0
@@ -780,7 +800,7 @@ def build_invalid_value_suggestions(
         "manual_review": "Manual verification required (preserve original until confirmed)",
     }
 
-    for item in invalid_report.get("invalid_findings", [])[:60]:
+    for item in invalid_report.get("invalid_findings", [])[:200]:
         col_name = item["column_name"]
         row_num = item["row_number"]
         if (row_num, col_name) in corrected_set:
@@ -791,7 +811,10 @@ def build_invalid_value_suggestions(
         proposed = item.get("suggested_value", "Manual review required")
         evidence = build_invalid_value_evidence(item)
         strat = strategy_label_map[action]
-        if item.get("validation_category") == "business_rule" and action == "replace_value":
+        c_method = (item.get("reference_stats") or {}).get("correction_method")
+        if c_method and proposed and not str(proposed).startswith(("Manual review", "Uncertain", "Needs", "[")):
+            strat = f"{strat} [{c_method}: {proposed}]"
+        elif item.get("validation_category") == "business_rule" and action == "replace_value":
             strat = f"Replace invalid value with verified reference ({proposed})"
 
         suggestions.append(
@@ -844,6 +867,10 @@ def run_data_correction_agent(
     anomaly_skip_cells: Set[Tuple[Optional[int], Optional[str]]] = set()
     imputed_rows_by_col: Dict[str, Set[int]] = {}
     for entry in corrected_cells_history or []:
+        # Non-mutating anomaly review resolutions (verify_keep / dismiss) must not block
+        # rule validation or status preservation tracking in explicit re-analysis.
+        if entry.get("action_type") in ("anomaly_verified", "anomaly_dismissed"):
+            continue
         r = entry.get("row_number")
         c = entry.get("column")
         if r is not None or c is not None:
@@ -858,6 +885,18 @@ def run_data_correction_agent(
         if entry.get("action_type") == "impute_value" and c and r:
             imputed_rows_by_col.setdefault(str(c), set()).add(int(r))
 
+    dup_exclude_idx: Set[int] = set()
+    if total_cols >= 2:
+        for grp in duplicate_report.get("duplicate_groups") or []:
+            if grp.get("duplicate_type") == "exact_duplicate":
+                for r in grp.get("redundant_rows") or []:
+                    if r is not None:
+                        dup_exclude_idx.add(int(r) - 1)
+        if not dup_exclude_idx:
+            for r in duplicate_report.get("exact_duplicate_rows") or []:
+                if r is not None:
+                    dup_exclude_idx.add(int(r) - 1)
+
     # 1. Intelligent data-type-aware missing-value recommendations
     col_classifications = missing_report.get("column_semantics") or classify_all_columns(work_df)
     for col_stat in missing_report.get("column_stats", []):
@@ -870,7 +909,7 @@ def run_data_correction_agent(
             "Critical" if pct >= 30 else "High" if pct >= 10 else "Medium" if pct >= 2 else "Low"
         )
 
-        excluded_idx = {r - 1 for r in imputed_rows_by_col.get(col_name, set())}
+        excluded_idx = {r - 1 for r in imputed_rows_by_col.get(col_name, set())} | dup_exclude_idx
         col_class = col_classifications.get(col_name) or classify_all_columns(work_df[[col_name]])[col_name]
         outcome = compute_strategy_outcome(
             df=work_df,
@@ -913,10 +952,13 @@ def run_data_correction_agent(
             )
 
     # 2. Intelligent Duplicate Group Recommendations (Exact, Key-Based, Composite-Key, Near-Duplicate)
-    reviewed_dup_groups = {
-        entry.get("group_id")
+    # Only suppress groups explicitly preserved as 'keep_all' or 'mark_not_duplicate' by content signature,
+    # never by sequential group IDs like 'EXACT-001' which shift across cleaned dataset versions.
+    preserved_dup_signatures = {
+        str(entry.get("original") or "").strip()
         for entry in (corrected_cells_history or [])
-        if entry.get("group_id")
+        if entry.get("action_type") in ("keep_all", "mark_not_duplicate", "dismiss_issue")
+        and entry.get("original")
     }
     dup_groups = duplicate_report.get("duplicate_groups")
     if dup_groups is not None:
@@ -928,13 +970,13 @@ def run_data_correction_agent(
             "manual_review": "Review conflicting/fuzzy duplicate group manually",
         }
         for grp in dup_groups[:40]:
-            gid = grp.get("group_id")
             row_nums = grp.get("row_numbers", [])
-            if gid and gid in reviewed_dup_groups:
+            matching_preview = ", ".join(
+                f"{k}={v}" for k, v in (grp.get("matching_values") or {}).items()
+            )
+            group_orig_sig = (matching_preview or f"Rows {', '.join(str(r) for r in row_nums)}").strip()
+            if group_orig_sig in preserved_dup_signatures:
                 continue
-            if all((r, None) in corrected_cells for r in grp.get("redundant_rows", [])):
-                if grp.get("duplicate_type") == "exact_duplicate":
-                    continue
 
             evidence = build_intelligent_duplicate_evidence(grp)
             rec_action = grp.get("recommended_action", "manual_review")
@@ -1029,7 +1071,11 @@ def run_data_correction_agent(
     eff_invalid_report = (
         invalid_report
         if invalid_report is not None
-        else run_invalid_value_agent(work_df, corrected_cells_history=corrected_cells_history)
+        else run_invalid_value_agent(
+            work_df,
+            corrected_cells_history=corrected_cells_history,
+            duplicate_report=duplicate_report,
+        )
     )
     invalid_cell_count = int(eff_invalid_report.get("total_invalid_values", 0))
     invalid_suggestions = build_invalid_value_suggestions(
@@ -1043,15 +1089,23 @@ def run_data_correction_agent(
     # 4. Statistical anomalies (Isolation Forest) -> Manual review ONLY (never automatic value replacement)
     seen_row_col = {(s.get("row_number"), s.get("target_column")) for s in suggestions}
     col_distributions = anomaly_report.get("column_distributions", {})
+    cat_profiles = anomaly_report.get("categorical_profiles", {})
     analyzed_features = anomaly_report.get("analyzed_columns", [])
     model_config = anomaly_report.get("model_config", {})
 
-    for anom in anomaly_report.get("anomalies", [])[:20]:
+    for anom in anomaly_report.get("anomalies", []):
         key = (anom["row_number"], anom["column_name"])
         if key in seen_row_col or key in anomaly_skip_cells:
             continue
         col_name = anom["column_name"]
-        col_stats = col_distributions.get(col_name) or compute_numeric_stats(work_df[col_name])
+        if anom.get("selected_method") == "Frequency Rarity":
+            col_stats = {
+                **(cat_profiles.get(col_name) or {}),
+                "optional_statistical_estimate": anom.get("optional_statistical_estimate"),
+                "core_categories": anom.get("core_categories") or (cat_profiles.get(col_name) or {}).get("core_categories"),
+            }
+        else:
+            col_stats = col_distributions.get(col_name) or compute_numeric_stats(work_df[col_name])
         median_val = col_stats.get("median")
         evidence = build_anomaly_evidence(
             col_name=col_name,
@@ -1093,10 +1147,16 @@ def run_data_correction_agent(
 
     # 5. Formatting inconsistencies (text standardization & ambiguity-safe date normalization)
     text_findings, text_suggestions, text_inconsistent = detect_text_formatting_issues(
-        work_df, corrected_cells=corrected_cells, generate_suggestions=True
+        work_df,
+        corrected_cells=corrected_cells,
+        generate_suggestions=True,
+        col_classifications=col_classifications,
     )
     date_findings, date_suggestions, date_inconsistent = detect_date_formatting_issues(
-        work_df, corrected_cells=corrected_cells, generate_suggestions=True
+        work_df,
+        corrected_cells=corrected_cells,
+        generate_suggestions=True,
+        col_classifications=col_classifications,
     )
 
     extra_findings.extend(text_findings)
@@ -1118,7 +1178,18 @@ def run_data_correction_agent(
     dedup_suggestions.sort(
         key=lambda item: (sev_order.get(item["severity"], 4), item.get("row_number") or 0)
     )
-    dedup_suggestions = dedup_suggestions[:100]
+    # Keep non-anomaly categories strictly within the existing cap without dropping
+    # any statistical anomaly findings that remain visible in AgentFindings/validation.
+    non_anomaly_suggestions = [
+        s for s in dedup_suggestions if s["issue_category"] != "statistical_anomaly"
+    ][:100]
+    anomaly_suggestions = [
+        s for s in dedup_suggestions if s["issue_category"] == "statistical_anomaly"
+    ]
+    dedup_suggestions = non_anomaly_suggestions + anomaly_suggestions
+    dedup_suggestions.sort(
+        key=lambda item: (sev_order.get(item["severity"], 4), item.get("row_number") or 0)
+    )
 
     # 6. Optional Gemini Explanation + Pydantic Validation
     dedup_suggestions, gemini_meta = enrich_suggestions_with_gemini(

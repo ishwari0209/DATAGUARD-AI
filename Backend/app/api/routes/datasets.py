@@ -40,6 +40,7 @@ from app.services.file_service import (
     resolve_safe_file_path,
 )
 from app.services.profiling_service import get_dataset_preview_from_disk
+from app.utils.validators import detect_csv_delimiter_from_bytes, format_delimiter_label
 
 router = APIRouter(prefix="/datasets", tags=["Datasets"])
 
@@ -146,6 +147,7 @@ def get_dataset_detail(
     dataset = _get_owned_dataset(dataset_id, current_user, db)
     stored_filename = dataset.stored_filename
     file_type = dataset.file_type
+    csv_delimiter = getattr(dataset, "csv_delimiter", None)
     dataset_data = DatasetRead.model_validate(dataset).model_dump()
     db.rollback()
 
@@ -154,6 +156,7 @@ def get_dataset_detail(
         file_path=file_path,
         file_type=file_type,
         limit=1,
+        delimiter=csv_delimiter,
     )
     return DatasetDetailResponse(**dataset_data, columns=columns)
 
@@ -172,6 +175,7 @@ def preview_dataset(
     dataset = _get_owned_dataset(dataset_id, current_user, db)
     stored_filename = dataset.stored_filename
     file_type = dataset.file_type
+    csv_delimiter = getattr(dataset, "csv_delimiter", None)
     dataset_schema = DatasetRead.model_validate(dataset)
     db.rollback()
 
@@ -180,13 +184,19 @@ def preview_dataset(
         file_path=file_path,
         file_type=file_type,
         limit=effective_limit,
+        delimiter=csv_delimiter,
     )
+    if file_type == "csv" and not csv_delimiter and file_path.is_file():
+        with file_path.open("rb") as fh:
+            csv_delimiter = detect_csv_delimiter_from_bytes(fh.read(131072))[2].delimiter
 
     return DatasetPreviewResponse(
         dataset=dataset_schema,
         columns=columns,
         preview_row_count=len(rows),
         rows=rows,
+        csv_delimiter=csv_delimiter,
+        csv_delimiter_label=format_delimiter_label(csv_delimiter),
     )
 
 
@@ -206,6 +216,7 @@ def get_dataset_columns(
             "filename": dataset.filename,
             "stored_filename": dataset.stored_filename,
             "file_type": dataset.file_type,
+            "csv_delimiter": getattr(dataset, "csv_delimiter", None),
         },
     )()
     db.rollback()

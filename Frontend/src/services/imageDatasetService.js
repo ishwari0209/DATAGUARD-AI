@@ -126,3 +126,9 @@ export async function fetchAuthorizedThumbnailBlobUrl(apiPath) {
   const response = await api.get(rel, { responseType: 'blob' });
   return window.URL.createObjectURL(response.data);
 }
+
+export function getCleanedRecordImageUrl(runId, recordId, exportId = null) {
+  if (!runId || !recordId) return null;
+  const base = `/api/image-analysis/${runId}/cleaned/records/${encodeURIComponent(recordId)}/image`;
+  return exportId ? `${base}?export_id=${encodeURIComponent(exportId)}` : base;
+}

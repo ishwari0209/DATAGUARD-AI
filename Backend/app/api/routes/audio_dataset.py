@@ -70,11 +70,26 @@ from app.services.audio_analysis_service import (
 from app.services.audio_evaluation_service import compute_audio_quality_scores
 from app.services.file_service import (
     delete_audio_bundle,
+    delete_cleaned_audio_dir,
     delete_cleaned_file,
     resolve_record_audio_disk_path,
     resolve_safe_audio_bundle_dir,
+    resolve_safe_audio_member_path,
+    resolve_safe_cleaned_audio_dir,
     resolve_safe_cleaned_path,
 )
+
+_AUDIO_MEDIA_TYPES = {
+    "wav": "audio/wav",
+    "mp3": "audio/mpeg",
+    "flac": "audio/flac",
+    "ogg": "audio/ogg",
+    "opus": "audio/opus",
+    "m4a": "audio/mp4",
+    "aac": "audio/aac",
+    "aiff": "audio/aiff",
+    "aif": "audio/aiff",
+}
 
 router = APIRouter(tags=["Audio & Audio-Multimodal Datasets"])
 
@@ -758,18 +773,71 @@ def stream_audio_record_endpoint(
     if not file_path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio file missing on disk.")
     ext = file_path.suffix.lower().lstrip(".")
-    media_map = {
-        "wav": "audio/wav",
-        "mp3": "audio/mpeg",
-        "flac": "audio/flac",
-        "ogg": "audio/ogg",
-        "opus": "audio/opus",
-        "m4a": "audio/mp4",
-        "aac": "audio/aac",
-        "aiff": "audio/aiff",
-        "aif": "audio/aiff",
-    }
-    return FileResponse(path=str(file_path), media_type=media_map.get(ext, "application/octet-stream"))
+    return FileResponse(path=str(file_path), media_type=_AUDIO_MEDIA_TYPES.get(ext, "application/octet-stream"))
+
+
+@router.get("/audio-analysis/{run_id}/cleaned/records/{record_id}/audio")
+def stream_cleaned_audio_record_endpoint(
+    run_id: int,
+    record_id: str,
+    export_id: Optional[int] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Stream an enhanced/cleaned audio file from the separate cleaned output directory for Before/After playback."""
+    run = _get_owned_audio_run(db, run_id, current_user)
+    q = db.query(AudioCleanedExport).filter(
+        AudioCleanedExport.audio_analysis_run_id == run.id,
+        AudioCleanedExport.user_id == current_user.id,
+        AudioCleanedExport.is_reverted.is_(False),
+    )
+    if export_id is not None:
+        q = q.filter(AudioCleanedExport.id == export_id)
+    exp = q.order_by(desc(AudioCleanedExport.created_at), desc(AudioCleanedExport.id)).first()
+    if not exp:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No active cleaned audio export found.",
+        )
+
+    qe = (run.summary_report or {}).get("quality_evaluation") or {}
+    exp_entry = (qe.get("exports") or {}).get(str(exp.id)) or {}
+    cleaned_dir_name = (
+        (exp_entry.get("after") or {}).get("cleaned_dir_name")
+        or (qe.get("after") or {}).get("cleaned_dir_name")
+    )
+    if not cleaned_dir_name:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Cleaned audio directory is unavailable for this export.",
+        )
+
+    cleaned_dir = resolve_safe_cleaned_audio_dir(cleaned_dir_name)
+    manifest_file = cleaned_dir / "cleaned_manifest.json"
+    rel_path: Optional[str] = None
+    if manifest_file.is_file():
+        try:
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+            for item in manifest.get("records") or []:
+                if str(item.get("record_id")) == str(record_id):
+                    rel_path = item.get("relative_path")
+                    break
+        except Exception:
+            rel_path = None
+
+    if not rel_path:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Processed cleaned audio not found for this record.",
+        )
+    target_path = resolve_safe_audio_member_path(cleaned_dir, rel_path)
+    if not target_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Processed cleaned audio file missing on disk.",
+        )
+    ext = target_path.suffix.lower().lstrip(".")
+    return FileResponse(path=str(target_path), media_type=_AUDIO_MEDIA_TYPES.get(ext, "application/octet-stream"))
 
 
 @router.get("/audio-analysis/{run_id}/report/download")
@@ -967,11 +1035,22 @@ def delete_audio_dataset_endpoint(
         e.stored_filename
         for e in db.query(AudioCleanedExport).filter(AudioCleanedExport.audio_dataset_id == ds.id).all()
     ]
+    cleaned_dirs = []
+    for r in db.query(AudioAnalysisRun).filter(AudioAnalysisRun.audio_dataset_id == ds.id).all():
+        qe = (r.summary_report or {}).get("quality_evaluation") or {}
+        if isinstance(qe.get("after"), dict) and qe["after"].get("cleaned_dir_name"):
+            cleaned_dirs.append(qe["after"]["cleaned_dir_name"])
+        for val in (qe.get("exports") or {}).values():
+            cd = ((val or {}).get("after") or {}).get("cleaned_dir_name")
+            if cd:
+                cleaned_dirs.append(cd)
     db.delete(ds)
     db.commit()
     delete_audio_bundle(bundle_id)
     for cf in cleaned_files:
         delete_cleaned_file(cf)
+    for cd in set(cleaned_dirs):
+        delete_cleaned_audio_dir(cd)
     return AudioDatasetDeleteResponse(
         message="Audio dataset and associated analysis runs deleted successfully.",
         dataset_id=dataset_id,

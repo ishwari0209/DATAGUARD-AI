@@ -75,7 +75,7 @@ export default function Footer() {
 
         <div className="mt-12 flex flex-col items-center justify-between gap-4 border-t border-sky-100 pt-6 text-xs text-ink-subtle sm:flex-row">
           <p>&copy; {new Date().getFullYear()} DataGuard AI. All rights reserved.</p>
-          <p>Phase 1 &mdash; Authentication, Dataset Ingestion &amp; Validation</p>
+        
         </div>
       </div>
     </footer>

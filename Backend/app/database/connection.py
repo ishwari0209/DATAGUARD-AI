@@ -120,6 +120,11 @@ def init_db() -> None:
                     )
                 )
 
+        if "datasets" in table_names:
+            ds_cols = {col["name"] for col in inspector.get_columns("datasets")}
+            if "csv_delimiter" not in ds_cols:
+                conn.execute(text("ALTER TABLE datasets ADD COLUMN csv_delimiter VARCHAR(16)"))
+
         if "dataset_classifications" in table_names:
             cls_cols = {col["name"] for col in inspector.get_columns("dataset_classifications")}
             if "recommended_image_column" not in cls_cols:
@@ -143,3 +148,39 @@ def init_db() -> None:
                 conn.execute(text("ALTER TABLE image_records ADD COLUMN source_url TEXT"))
             if "fetch_status" not in img_rec_cols:
                 conn.execute(text("ALTER TABLE image_records ADD COLUMN fetch_status VARCHAR(48)"))
+
+        if "evaluation_benchmarks" in table_names:
+            bench_cols = {col["name"] for col in inspector.get_columns("evaluation_benchmarks")}
+            bench_additions = [
+                ("dataset_type", "VARCHAR(32) NOT NULL DEFAULT 'tabular'"),
+                ("detected_modalities", f"{json_type} NOT NULL DEFAULT {json_arr_default}"),
+                ("source_dataset_id", "INTEGER"),
+                ("source_dataset_type", "VARCHAR(32)"),
+                ("annotation_source", "VARCHAR(32) NOT NULL DEFAULT 'none'"),
+                ("validation_report", f"{json_type} NOT NULL DEFAULT {json_obj_default}"),
+                ("cleaned_filename", "VARCHAR(255)"),
+                ("cleaned_stored_filename", "VARCHAR(255)"),
+                ("cleaned_file_type", "VARCHAR(20)"),
+            ]
+            for col_name, col_ddl in bench_additions:
+                if col_name not in bench_cols:
+                    conn.execute(text(f"ALTER TABLE evaluation_benchmarks ADD COLUMN {col_name} {col_ddl}"))
+
+        if "evaluation_runs" in table_names:
+            ev_cols = {col["name"] for col in inspector.get_columns("evaluation_runs")}
+            ev_additions = [
+                ("dataset_type", "VARCHAR(32) NOT NULL DEFAULT 'tabular'"),
+                ("detected_modalities", f"{json_type} NOT NULL DEFAULT {json_arr_default}"),
+                ("source_dataset_id", "INTEGER"),
+                ("source_dataset_type", "VARCHAR(32)"),
+                ("pipeline_name", "VARCHAR(128)"),
+                ("pipeline_agents", f"{json_type} NOT NULL DEFAULT {json_arr_default}"),
+                ("annotation_source", "VARCHAR(32) NOT NULL DEFAULT 'none'"),
+                ("current_stage", "VARCHAR(64) DEFAULT 'completed'"),
+                ("progress_state", f"{json_type} NOT NULL DEFAULT {json_obj_default}"),
+                ("agent_states", f"{json_type} NOT NULL DEFAULT {json_obj_default}"),
+                ("modality_metrics", f"{json_type} NOT NULL DEFAULT {json_obj_default}"),
+            ]
+            for col_name, col_ddl in ev_additions:
+                if col_name not in ev_cols:
+                    conn.execute(text(f"ALTER TABLE evaluation_runs ADD COLUMN {col_name} {col_ddl}"))

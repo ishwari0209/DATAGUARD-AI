@@ -3,10 +3,12 @@ import {
   AlertCircle,
   CheckCircle2,
   Download,
+  Eye,
   RefreshCw,
   ShieldCheck,
   Sparkles,
   TrendingUp,
+  X,
 } from 'lucide-react';
 import { formatBytes, formatDateTime } from '../../utils/formatters';
 
@@ -29,6 +31,8 @@ export default function PostCorrectionValidationCard({
 
   const resolvedList = report.issues_resolved || [];
   const remainingList = report.issues_remaining || [];
+  const verifiedList = report.verified_legitimate || [];
+  const dismissedList = report.dismissed_alerts || [];
   const newlyDiscoveredList = report.newly_discovered_issues || [];
 
   return (
@@ -88,7 +92,7 @@ export default function PostCorrectionValidationCard({
       </div>
 
       {/* Metrics Summary Grid */}
-      <div className="mt-5 grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-6">
+      <div className="mt-5 grid grid-cols-2 gap-3.5 sm:grid-cols-4 lg:grid-cols-4">
         <div className="rounded-xl border border-sky-100 bg-[#F6FBFF] p-3.5">
           <p className="text-[11px] font-medium text-ink-subtle">Corrections Approved</p>
           <p className="mt-1 text-xl font-bold text-[#101828]">
@@ -111,14 +115,28 @@ export default function PostCorrectionValidationCard({
         </div>
 
         <div className="rounded-xl border border-amber-200/80 bg-amber-50/50 p-3.5">
-          <p className="text-[11px] font-medium text-amber-800">Issues Remaining</p>
+          <p className="text-[11px] font-medium text-amber-800">Confirmed Issues Remaining</p>
           <p className="mt-1 text-xl font-bold text-amber-700">
-            {report.issues_remaining_count ?? remainingList.length}
+            {report.confirmed_issues_remaining_count ?? report.issues_remaining_count ?? remainingList.length}
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-teal-200/80 bg-teal-50/50 p-3.5">
+          <p className="text-[11px] font-medium text-teal-800">Verified Legitimate Anomalies</p>
+          <p className="mt-1 text-xl font-bold text-teal-700">
+            {report.verified_legitimate_count ?? verifiedList.length}
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
+          <p className="text-[11px] font-medium text-slate-700">Dismissed Alerts (Unconfirmed)</p>
+          <p className="mt-1 text-xl font-bold text-slate-700">
+            {report.dismissed_alerts_count ?? dismissedList.length}
           </p>
         </div>
 
         <div className="rounded-xl border border-sky-200/80 bg-[#EAF6FF]/70 p-3.5">
-          <p className="text-[11px] font-medium text-sky-800">Newly Discovered</p>
+          <p className="text-[11px] font-medium text-sky-800">Newly Discovered Anomalies</p>
           <p className="mt-1 text-xl font-bold text-sky-700">
             {report.newly_discovered_count ?? newlyDiscoveredList.length}
           </p>
@@ -164,7 +182,7 @@ export default function PostCorrectionValidationCard({
         </div>
       )}
 
-      {/* Breakdown Lists: Resolved vs Remaining vs Newly Discovered */}
+      {/* Breakdown Lists: Resolved vs Remaining vs Verified vs Dismissed vs Newly Discovered */}
       <div className="mt-5 grid grid-cols-1 gap-4 lg:grid-cols-3">
         <div className="rounded-xl border border-emerald-100 bg-emerald-50/35 p-4">
           <p className="flex items-center gap-1.5 text-xs font-bold text-emerald-900">
@@ -187,10 +205,10 @@ export default function PostCorrectionValidationCard({
         <div className="rounded-xl border border-amber-100 bg-amber-50/35 p-4">
           <p className="flex items-center gap-1.5 text-xs font-bold text-amber-900">
             <AlertCircle className="h-3.5 w-3.5 text-amber-600" />
-            Issues Remaining ({remainingList.length})
+            Confirmed Issues Remaining ({remainingList.length})
           </p>
           {remainingList.length === 0 ? (
-            <p className="mt-2 text-[11px] text-ink-subtle">Zero remaining known issues.</p>
+            <p className="mt-2 text-[11px] text-ink-subtle">Zero remaining confirmed issues.</p>
           ) : (
             <ul className="mt-2 space-y-1 text-[11px] text-amber-900">
               {remainingList.slice(0, 6).map((item, i) => (
@@ -222,6 +240,65 @@ export default function PostCorrectionValidationCard({
           )}
         </div>
       </div>
+
+      {(verifiedList.length > 0 || dismissedList.length > 0) && (
+        <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="rounded-xl border border-teal-200/80 bg-teal-50/40 p-4">
+            <p className="flex items-center gap-1.5 text-xs font-bold text-teal-900">
+              <Eye className="h-3.5 w-3.5 text-teal-600" />
+              Verified Legitimate Anomalies ({verifiedList.length})
+            </p>
+            <p className="mt-0.5 text-[11px] text-teal-800/80">
+              Confirmed valid extremes preserved unchanged and excluded from unresolved counts.
+            </p>
+            {verifiedList.length > 0 && (
+              <ul className="mt-2 space-y-1 text-[11px] text-teal-900">
+                {verifiedList.slice(0, 6).map((item, i) => (
+                  <li key={i} className="truncate font-mono">
+                    &bull; {item.column_name} (Row {item.row_number}): {item.observed_value}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+            <p className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
+              <X className="h-3.5 w-3.5 text-slate-600" />
+              Dismissed Alerts ({dismissedList.length})
+            </p>
+            <p className="mt-0.5 text-[11px] text-slate-600">
+              Suppressed alerts (original values kept; not counted as confirmed valid values).
+            </p>
+            {dismissedList.length > 0 && (
+              <ul className="mt-2 space-y-1 text-[11px] text-slate-800">
+                {dismissedList.slice(0, 6).map((item, i) => (
+                  <li key={i} className="truncate font-mono">
+                    &bull; {item.column_name} (Row {item.row_number}): {item.observed_value}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
+
+      {report.duplicate_validation && (
+        <div className="mt-4 rounded-xl border border-sky-100 bg-[#F8FCFF] px-4 py-3 text-xs text-[#101828]">
+          <span className="font-bold">Duplicate Summary (Groups vs. Rows): </span>
+          <span>
+            {report.duplicate_validation.resolved_duplicate_groups ?? 0} group(s) resolved (
+            {report.duplicate_validation.resolved_duplicate_rows ?? 0} redundant row(s) removed)
+            {' • '}
+            {report.duplicate_validation.remaining_unresolved_groups ?? 0} unresolved group(s) remaining (
+            {report.duplicate_validation.remaining_exact_duplicate_rows ?? 0} exact duplicate row(s))
+            {' • '}
+            {report.duplicate_validation.kept_duplicate_groups ?? 0} kept
+            {' • '}
+            {report.duplicate_validation.dismissed_duplicate_groups ?? 0} dismissed
+          </span>
+        </div>
+      )}
 
       <p className="mt-4 text-[11px] text-ink-subtle">
         Post-correction validation checks the cleaned dataset deterministically and never triggers an

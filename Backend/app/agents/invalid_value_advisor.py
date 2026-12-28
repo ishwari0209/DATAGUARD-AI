@@ -515,6 +515,24 @@ def generate_invalid_value_edit_suggestions(
                     )
 
     # -------------------------------------------------------------------------
+    # E. DETERMINISTIC RULE-BASED CANONICAL RECOVERY (non-ID/contact only)
+    # -------------------------------------------------------------------------
+    col_sem_type = classifications.get(col_name, {}).get("semantic_type")
+    if col_sem_type not in {"Identifier (ID)", "Email / Phone"}:
+        cand_canon = ref_vals.get("candidate_canonical")
+        if cand_canon and str(cand_canon) != raw_cell.strip():
+            ev_type = str(ref_vals.get("evidence_type") or "")
+            is_rule_norm = ev_type == "punctuation_noise_variant" or ref_vals.get("correction_basis") == "rule_based_recovery"
+            _add_option(
+                proposed_value=str(cand_canon),
+                reason=f"Normalized '{raw_cell.strip()}' to canonical column value '{cand_canon}'.",
+                evidence_text=f"Rule/similarity recovery ({ref_vals.get('correction_method', ev_type or 'canonical_match')}).",
+                source_type="Deterministic Inference",
+                trust_tier="evidence_supported" if is_rule_norm else "inferred",
+                confidence=0.92 if is_rule_norm else 0.82,
+            )
+
+    # -------------------------------------------------------------------------
     # Optional Gemini LLM Contextual Suggestion (strictly tagged "inferred", never "verified")
     # -------------------------------------------------------------------------
     settings = get_settings()

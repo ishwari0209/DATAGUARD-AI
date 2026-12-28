@@ -85,6 +85,7 @@ class ImageCorrectionAgent:
 
         recommended_action = str(issue.get("suggested_action") or "manual_review")
         suggested_value: Optional[str] = None
+        available_methods: List[Dict[str, str]] = []
         confidence = 0.72
         requires_manual_review = True
         expected_impact = "Improves dataset integrity without altering original uploaded files."
@@ -141,30 +142,169 @@ class ImageCorrectionAgent:
                 ]
 
         elif cat == "image_quality":
-            if is_url_record:
-                recommended_action = "remove_row" if itype == "extremely_small_image" else "replace_url"
-                confidence = 0.82 if itype == "extremely_small_image" else 0.72
+            alt_replace_actions = (
+                [
+                    {"key": "replace_url", "label": "Optional: Replace URL"},
+                    {"key": "edit_url", "label": "Optional: Edit URL"},
+                ]
+                if is_url_record
+                else [{"key": "replace_image", "label": "Optional: Replace Image"}]
+            )
+
+            if itype == "extremely_small_image":
+                recommended_action = "remove_row"
+                confidence = 0.82
                 requires_manual_review = True
-                expected_impact = "Replaces low-quality remote image URL or removes the affected record cleanly."
+                expected_impact = (
+                    "Removes non-viable tiny image, or allows optional replacement / lossy upscaling after review."
+                )
                 available_actions = [
-                    {"key": "edit_url", "label": "Edit URL"},
-                    {"key": "replace_url", "label": "Replace URL"},
+                    {"key": "remove_row", "label": "Remove Row"},
+                    {"key": "upscale_image", "label": "Upscale (Lossy Review)"},
+                    *alt_replace_actions,
+                    {"key": "reject", "label": "Reject (Keep Original)"},
+                ]
+            elif itype == "low_resolution_image":
+                tw = details.get("target_width") or details.get("min_width")
+                th = details.get("target_height") or details.get("min_height")
+                recommended_action = "upscale_image"
+                suggested_value = (
+                    f"{tw}x{th} (LANCZOS)" if tw and th else "LANCZOS Aspect-Preserving Upscale"
+                )
+                confidence = 0.68
+                requires_manual_review = True
+                expected_impact = (
+                    "Upscales dimensions via aspect-preserving LANCZOS interpolation; fine details absent at capture cannot be recovered."
+                )
+                available_methods = [
+                    {"key": "LANCZOS Aspect-Preserving Upscale", "label": "LANCZOS Sharp Upscale (Recommended)"},
+                    {"key": "BICUBIC Smooth Upscale", "label": "BICUBIC Smooth Upscale"},
+                ]
+                available_actions = [
+                    {"key": "upscale_image", "label": f"Upscale ({tw}x{th})" if tw and th else "Upscale Image"},
+                    *alt_replace_actions,
+                    {"key": "remove_row", "label": "Remove Row"},
+                    {"key": "reject", "label": "Reject (Keep Original)"},
+                ]
+            elif itype == "blurry_image":
+                recommended_action = "sharpen_image"
+                suggested_value = "Controlled UnsharpMask (Balanced)"
+                confidence = 0.66
+                requires_manual_review = True
+                expected_impact = (
+                    "Applies controlled unsharp masking to sharpen existing image edges; heavy motion or out-of-focus blur cannot restore lost capture details."
+                )
+                available_methods = [
+                    {"key": "Controlled UnsharpMask (Balanced)", "label": "Controlled UnsharpMask (Recommended)"},
+                    {"key": "Gentle UnsharpMask", "label": "Gentle UnsharpMask"},
+                    {"key": "Edge Detail Enhancement", "label": "Edge Detail Enhancement"},
+                ]
+                available_actions = [
+                    {"key": "sharpen_image", "label": "Sharpen Image"},
+                    {"key": "enhance_contrast", "label": "Boost Edge Contrast"},
+                    *alt_replace_actions,
+                    {"key": "remove_row", "label": "Remove Row"},
+                    {"key": "reject", "label": "Reject (Keep Original)"},
+                ]
+            elif itype == "noisy_image":
+                recommended_action = "denoise_image"
+                suggested_value = "Edge-Preserving Denoise"
+                confidence = 0.72
+                requires_manual_review = True
+                expected_impact = (
+                    "Applies edge-preserving denoising to reduce high-frequency noise; mild softening of fine textures may occur."
+                )
+                available_methods = [
+                    {"key": "Edge-Preserving Denoise", "label": "Edge-Preserving Denoise (Recommended)"},
+                    {"key": "Mild Median Smooth", "label": "Mild 3x3 Median Blend"},
+                ]
+                available_actions = [
+                    {"key": "denoise_image", "label": "Denoise Image"},
+                    *alt_replace_actions,
+                    {"key": "remove_row", "label": "Remove Row"},
+                    {"key": "reject", "label": "Reject (Keep Original)"},
+                ]
+            elif itype == "underexposed_image":
+                recommended_action = "adjust_brightness"
+                suggested_value = "Luminance Gamma Lift"
+                confidence = 0.74
+                requires_manual_review = True
+                expected_impact = (
+                    "Brightens dark image via adaptive luminance gamma; deeply crushed shadows may still lack recoverable detail."
+                )
+                available_methods = [
+                    {"key": "Luminance Gamma Lift", "label": "Luminance Gamma Lift (Recommended)"},
+                    {"key": "Luminance Gamma + Contrast Lift", "label": "Brightness + Contrast Lift"},
+                ]
+                available_actions = [
+                    {"key": "adjust_brightness", "label": "Adjust Brightness"},
+                    {"key": "enhance_contrast", "label": "Enhance Contrast"},
+                    *alt_replace_actions,
+                    {"key": "remove_row", "label": "Remove Row"},
+                    {"key": "reject", "label": "Reject (Keep Original)"},
+                ]
+            elif itype == "overexposed_image":
+                recommended_action = "adjust_exposure"
+                suggested_value = "Exposure Gamma Recovery"
+                confidence = 0.68
+                requires_manual_review = True
+                expected_impact = (
+                    "Balances overexposed midtones via adaptive gamma; saturated white clipped regions cannot recover lost texture."
+                )
+                available_methods = [
+                    {"key": "Exposure Gamma Recovery", "label": "Exposure Gamma Recovery (Recommended)"},
+                ]
+                available_actions = [
+                    {"key": "adjust_exposure", "label": "Adjust Exposure"},
+                    {"key": "enhance_contrast", "label": "Enhance Contrast"},
+                    *alt_replace_actions,
+                    {"key": "remove_row", "label": "Remove Row"},
+                    {"key": "reject", "label": "Reject (Keep Original)"},
+                ]
+            elif itype == "low_contrast_image":
+                recommended_action = "enhance_contrast"
+                suggested_value = "Tone-Preserving Autocontrast"
+                confidence = 0.75
+                requires_manual_review = True
+                expected_impact = (
+                    "Improves tonal contrast cleanly via tone-preserving autocontrast without hard clipping."
+                )
+                available_methods = [
+                    {"key": "Tone-Preserving Autocontrast", "label": "Tone-Preserving Autocontrast (Recommended)"},
+                    {"key": "Mild Contrast Boost (1.25x)", "label": "Mild Contrast Boost (1.25x)"},
+                ]
+                available_actions = [
+                    {"key": "enhance_contrast", "label": "Enhance Contrast"},
+                    {"key": "adjust_brightness", "label": "Adjust Brightness"},
+                    *alt_replace_actions,
+                    {"key": "remove_row", "label": "Remove Row"},
+                    {"key": "reject", "label": "Reject (Keep Original)"},
+                ]
+            elif itype == "unusual_aspect_ratio":
+                dw = details.get("target_width")
+                dh = details.get("target_height")
+                dim_label = f"{dw}x{dh}" if dw and dh else "standard"
+                recommended_action = "normalize_dimensions"
+                suggested_value = dim_label
+                confidence = 0.74
+                requires_manual_review = True
+                expected_impact = (
+                    f"Normalizes extreme aspect ratio to {dim_label} using aspect-preserving padding or crop without stretching."
+                )
+                available_actions = [
+                    {"key": "normalize_dimensions", "label": f"Pad to {dim_label}"},
+                    {"key": "normalize_dimensions_crop", "label": f"Crop to {dim_label}"},
+                    *alt_replace_actions,
                     {"key": "remove_row", "label": "Remove Row"},
                     {"key": "reject", "label": "Reject (Keep Original)"},
                 ]
             else:
-                if itype == "extremely_small_image":
-                    recommended_action = "remove_row"
-                    confidence = 0.82
-                    requires_manual_review = True
-                    expected_impact = "Removes non-viable tiny image or allows replacement with higher-resolution asset."
-                else:
-                    recommended_action = "replace_image"
-                    confidence = 0.70
-                    requires_manual_review = True
-                    expected_impact = "Allows replacing or filtering low-quality image in cleaned export."
+                recommended_action = "replace_url" if is_url_record else "replace_image"
+                confidence = 0.70
+                requires_manual_review = True
+                expected_impact = "Allows replacing or filtering low-quality image in cleaned export."
                 available_actions = [
-                    {"key": "replace_image", "label": "Replace Image"},
+                    *alt_replace_actions,
                     {"key": "remove_row", "label": "Remove Row"},
                     {"key": "reject", "label": "Reject (Keep Original)"},
                 ]
@@ -218,11 +358,15 @@ class ImageCorrectionAgent:
                 dim_label = f"{dw}x{dh}" if dw and dh else "standard"
                 recommended_action = "normalize_dimensions"
                 suggested_value = dim_label
-                confidence = 0.78
+                confidence = 0.80
                 requires_manual_review = True
-                expected_impact = f"Resizes cleaned copy to dataset standard {dim_label} while keeping original intact."
+                expected_impact = (
+                    f"Resizes cleaned copy to dataset standard {dim_label} while preserving aspect ratio (padding or crop, never stretching) and keeping original intact."
+                )
                 available_actions = [
-                    {"key": "normalize_dimensions", "label": f"Resize to {dim_label}"},
+                    {"key": "normalize_dimensions", "label": f"Resize to {dim_label} (Pad)"},
+                    {"key": "normalize_dimensions_crop", "label": f"Resize to {dim_label} (Center Crop)"},
+                    {"key": "replace_image", "label": "Replace Image"},
                     {"key": "remove_row", "label": "Remove Row"},
                     {"key": "reject", "label": "Reject (Keep Original)"},
                 ]
@@ -353,6 +497,7 @@ class ImageCorrectionAgent:
             "requires_manual_review": requires_manual_review,
             "explanation_source": "Python Rules",
             "available_actions": available_actions,
+            "available_methods": available_methods,
             "expected_impact": expected_impact,
         }
 

@@ -37,6 +37,7 @@ import {
   decideAudioSuggestion,
   downloadAudioQualityReport,
   downloadCleanedAudioDataset,
+  fetchAuthorizedAudioPathBlobUrl,
   getAudioAnalysisResults,
   getAudioAnalysisStatus,
   getAudioCorrectionHistory,
@@ -70,6 +71,69 @@ const STATUS_BADGE = {
   rejected: 'bg-rose-50 text-rose-800 border-rose-200',
   applied: 'bg-emerald-50 text-emerald-800 border-emerald-200',
 };
+
+function fmtMetric(val, suffix = '') {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return '—';
+  return `${Number(val).toFixed(1)}${suffix}`;
+}
+
+function AuthorizedAudioPlayer({ src, label, tone = 'slate' }) {
+  const [blobUrl, setBlobUrl] = useState(null);
+  const [loadingAudio, setLoadingAudio] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    let currentUrl = null;
+    if (!src || typeof fetchAuthorizedAudioPathBlobUrl !== 'function') {
+      setBlobUrl(null);
+      return undefined;
+    }
+    setLoadingAudio(true);
+    fetchAuthorizedAudioPathBlobUrl(src)
+      .then((url) => {
+        if (!active) {
+          if (url && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url);
+          return;
+        }
+        currentUrl = url;
+        setBlobUrl(url);
+      })
+      .catch(() => {
+        if (active) setBlobUrl(null);
+      })
+      .finally(() => {
+        if (active) setLoadingAudio(false);
+      });
+    return () => {
+      active = false;
+      if (currentUrl && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(currentUrl);
+      }
+    };
+  }, [src]);
+
+  const borderCls =
+    tone === 'emerald'
+      ? 'border-emerald-200 bg-emerald-50/40'
+      : 'border-sky-100 bg-[#F8FCFF]';
+  const titleCls = tone === 'emerald' ? 'text-emerald-800' : 'text-[#101828]';
+
+  return (
+    <div className={`rounded-xl border p-2.5 space-y-1.5 ${borderCls}`}>
+      <div className="flex items-center justify-between gap-2">
+        <span className={`text-[10px] font-bold uppercase tracking-wide ${titleCls}`}>{label}</span>
+        {loadingAudio && <Loader2 className="h-3 w-3 animate-spin text-sky-600" />}
+      </div>
+      <audio
+        controls
+        preload="none"
+        src={blobUrl || undefined}
+        aria-label={label}
+        className="w-full h-8"
+      />
+    </div>
+  );
+}
 
 export default function AudioAnalysisDashboardPage() {
   const { runId } = useParams();
@@ -727,6 +791,24 @@ export default function AudioAnalysisDashboardPage() {
               const isUrlRecord = Boolean(
                 iss.details?.is_url_record || sugg?.evidence?.reference_values?.is_url_record
               );
+              const procResult = sugg?.evidence?.processing_result || null;
+              const beforeMetrics = procResult?.before_metrics || iss.details || {};
+              const afterMetrics = procResult?.after_metrics || null;
+              const originalAudioUrl =
+                procResult?.original_audio_url ||
+                (dataset?.id && iss.record_id && !isUrlRecord && iss.issue_category !== 'missing_audio'
+                  ? `/api/audio-datasets/${dataset.id}/records/${encodeURIComponent(iss.record_id)}/audio`
+                  : null);
+              const cleanedAudioUrl =
+                procResult?.cleaned_audio_url ||
+                (isApplied && activeExport && iss.record_id
+                  ? `/api/audio-analysis/${runId}/cleaned/records/${encodeURIComponent(iss.record_id)}/audio`
+                  : null);
+              const showAudioComparisonPlayers =
+                iss.issue_category === 'audio_signal' || Boolean(cleanedAudioUrl);
+              const procStatusLabel =
+                procResult?.processing_status || sugg?.status || 'pending';
+              const isClippingManualWarning = iss.issue_type === 'audio_clipping';
 
               return (
                 <div
@@ -803,7 +885,88 @@ export default function AudioAnalysisDashboardPage() {
                             <strong className="text-[#101828]">{sugg.recommended_action}</strong>
                             {sugg.suggested_value ? ` (${sugg.suggested_value})` : ''} &bull; Confidence:{' '}
                             <strong className="text-[#101828]">{Math.round((sugg.confidence || 0) * 100)}%</strong>
+                            {' '}&bull; Status:{' '}
+                            <strong className="capitalize text-[#101828]">{procStatusLabel}</strong>
                           </p>
+                        )}
+                        {(procResult?.correction_method ||
+                          beforeMetrics?.loudness_lufs != null ||
+                          beforeMetrics?.rms_volume_db != null ||
+                          beforeMetrics?.noise_floor_db != null ||
+                          beforeMetrics?.clarity_score != null ||
+                          afterMetrics) && (
+                          <div className="mt-2 rounded-xl border border-sky-100 bg-[#F8FCFF] p-3 text-[11px] space-y-1.5">
+                            {procResult?.correction_method && (
+                              <p className="font-semibold text-emerald-800">
+                                Enhancement Method: {procResult.correction_method}
+                              </p>
+                            )}
+                            {procResult?.processing_error && (
+                              <p className="font-semibold text-rose-700">
+                                Processing Failed: {procResult.processing_error}
+                              </p>
+                            )}
+                            <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-[#101828]">
+                              {(beforeMetrics?.loudness_lufs != null ||
+                                beforeMetrics?.rms_volume_db != null ||
+                                afterMetrics?.loudness_lufs != null) && (
+                                <span>
+                                  Loudness:{' '}
+                                  {fmtMetric(beforeMetrics?.loudness_lufs ?? beforeMetrics?.rms_volume_db, ' LUFS')}
+                                  {afterMetrics
+                                    ? ` → ${fmtMetric(afterMetrics?.loudness_lufs ?? afterMetrics?.rms_volume_db, ' LUFS')}`
+                                    : ''}
+                                </span>
+                              )}
+                              {(beforeMetrics?.noise_floor_db != null || afterMetrics?.noise_floor_db != null) && (
+                                <span>
+                                  Noise Floor: {fmtMetric(beforeMetrics?.noise_floor_db, ' dBFS')}
+                                  {afterMetrics ? ` → ${fmtMetric(afterMetrics?.noise_floor_db, ' dBFS')}` : ''}
+                                </span>
+                              )}
+                              {(beforeMetrics?.estimated_snr_db != null || afterMetrics?.estimated_snr_db != null) && (
+                                <span>
+                                  SNR: {fmtMetric(beforeMetrics?.estimated_snr_db, ' dB')}
+                                  {afterMetrics ? ` → ${fmtMetric(afterMetrics?.estimated_snr_db, ' dB')}` : ''}
+                                </span>
+                              )}
+                              {(beforeMetrics?.clarity_score != null || afterMetrics?.clarity_score != null) && (
+                                <span>
+                                  Signal Clarity: {fmtMetric(beforeMetrics?.clarity_score, '/100')}
+                                  {afterMetrics ? ` → ${fmtMetric(afterMetrics?.clarity_score, '/100')}` : ''}
+                                </span>
+                              )}
+                              {(beforeMetrics?.silence_pct != null || afterMetrics?.silence_pct != null) && (
+                                <span>
+                                  Silence: {fmtMetric(beforeMetrics?.silence_pct, '%')}
+                                  {afterMetrics ? ` → ${fmtMetric(afterMetrics?.silence_pct, '%')}` : ''}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                        {isClippingManualWarning && !isApplied && (
+                          <p className="mt-1 text-[11px] font-medium text-amber-800">
+                            Clipping removes peak waveform data that cannot be reliably recovered; review manually, replace audio, or choose optional headroom attenuation.
+                          </p>
+                        )}
+                        {showAudioComparisonPlayers && (originalAudioUrl || cleanedAudioUrl) && (
+                          <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            {originalAudioUrl && (
+                              <AuthorizedAudioPlayer
+                                src={originalAudioUrl}
+                                label="Original Audio"
+                                tone="slate"
+                              />
+                            )}
+                            {cleanedAudioUrl && (
+                              <AuthorizedAudioPlayer
+                                src={cleanedAudioUrl}
+                                label="Enhanced Audio"
+                                tone="emerald"
+                              />
+                            )}
+                          </div>
                         )}
                         {sugg?.replacement_filename && (
                           <p className="text-xs font-semibold text-emerald-700">
@@ -842,7 +1005,20 @@ export default function AudioAnalysisDashboardPage() {
                             </button>
                           )}
 
-                          {!isManualDup && isPotentialConflict && (
+                          {!isManualDup && isClippingManualWarning && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() =>
+                                handleDecide(sugg.id, 'approved', { selectedAction: 'declip_normalize' })
+                              }
+                              className="inline-flex items-center gap-1 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 px-3 py-1.5 text-xs font-semibold text-amber-900 disabled:opacity-50"
+                            >
+                              Attenuate Headroom (-1.5 dBFS)
+                            </button>
+                          )}
+
+                          {!isManualDup && isPotentialConflict && !isClippingManualWarning && (
                             <button
                               type="button"
                               disabled={isBusy}
@@ -1172,6 +1348,74 @@ export default function AudioAnalysisDashboardPage() {
                   <p className="text-[#101828]">
                     <strong>Expected Impact:</strong> {detailModal.suggestion.expected_impact}
                   </p>
+                )}
+                {(detailModal.suggestion?.evidence?.processing_result ||
+                  (detailModal.issue.issue_category === 'audio_signal' && dataset?.id)) && (
+                  <div className="rounded-xl border border-sky-100 bg-[#F8FCFF] p-3 space-y-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {(detailModal.suggestion?.evidence?.processing_result?.original_audio_url ||
+                        (dataset?.id && detailModal.issue.record_id)) && (
+                        <AuthorizedAudioPlayer
+                          src={
+                            detailModal.suggestion?.evidence?.processing_result?.original_audio_url ||
+                            `/api/audio-datasets/${dataset.id}/records/${encodeURIComponent(detailModal.issue.record_id)}/audio`
+                          }
+                          label="Original Audio"
+                          tone="slate"
+                        />
+                      )}
+                      {detailModal.suggestion?.evidence?.processing_result?.cleaned_audio_url && (
+                        <AuthorizedAudioPlayer
+                          src={detailModal.suggestion.evidence.processing_result.cleaned_audio_url}
+                          label="Enhanced Audio"
+                          tone="emerald"
+                        />
+                      )}
+                    </div>
+                    {detailModal.suggestion?.evidence?.processing_result && (
+                      <div className="space-y-1 text-[11px] bg-white rounded-lg border border-emerald-200 p-2.5">
+                        <p>
+                          <strong>Enhancement Method:</strong>{' '}
+                          {detailModal.suggestion.evidence.processing_result.correction_method ||
+                            detailModal.suggestion.recommended_action}
+                        </p>
+                        <p>
+                          <strong>Processing Status:</strong>{' '}
+                          <span className="capitalize">
+                            {detailModal.suggestion.evidence.processing_result.processing_status}
+                          </span>
+                        </p>
+                        <div className="flex flex-wrap gap-3 font-mono pt-1">
+                          <span>
+                            Loudness:{' '}
+                            {fmtMetric(
+                              detailModal.suggestion.evidence.processing_result.before_metrics?.loudness_lufs ??
+                                detailModal.suggestion.evidence.processing_result.before_metrics?.rms_volume_db,
+                              ' LUFS'
+                            )}{' '}
+                            &rarr;{' '}
+                            {fmtMetric(
+                              detailModal.suggestion.evidence.processing_result.after_metrics?.loudness_lufs ??
+                                detailModal.suggestion.evidence.processing_result.after_metrics?.rms_volume_db,
+                              ' LUFS'
+                            )}
+                          </span>
+                          <span>
+                            Noise:{' '}
+                            {fmtMetric(detailModal.suggestion.evidence.processing_result.before_metrics?.noise_floor_db, ' dBFS')}{' '}
+                            &rarr;{' '}
+                            {fmtMetric(detailModal.suggestion.evidence.processing_result.after_metrics?.noise_floor_db, ' dBFS')}
+                          </span>
+                          <span>
+                            Clarity:{' '}
+                            {fmtMetric(detailModal.suggestion.evidence.processing_result.before_metrics?.clarity_score, '/100')}{' '}
+                            &rarr;{' '}
+                            {fmtMetric(detailModal.suggestion.evidence.processing_result.after_metrics?.clarity_score, '/100')}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 )}
                 <pre className="rounded-xl border border-sky-100 bg-[#F7FBFF] p-3 text-[11px] overflow-x-auto">
                   {JSON.stringify(

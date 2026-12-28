@@ -222,17 +222,23 @@ export default function AnalysisDashboardPage() {
     }
   };
 
-  const handleApplyCorrections = async () => {
-    if (!activeRunId || applyingRef.current) return;
+  const handleApplyCorrections = async (options = {}) => {
+    if (!activeRunId || applyingRef.current) return null;
     applyingRef.current = true;
     setApplying(true);
     try {
-      const res = await applyApprovedCorrections(activeRunId);
-      toast.success(res.message, 'Cleaned Dataset Created');
+      const res = await applyApprovedCorrections(activeRunId, options);
+      toast.success(res.message, 'Cleaned Dataset Updated');
       const fresh = await getAnalysisResults(activeRunId);
       setResults(fresh);
+      return res;
     } catch (err) {
-      toast.error(extractApiError(err, 'Unable to apply approved corrections.'));
+      const msg = extractApiError(err, 'Unable to apply approved corrections.');
+      toast.error(msg);
+      if (options?.includeAnomalyReviews) {
+        throw new Error(msg);
+      }
+      return null;
     } finally {
       applyingRef.current = false;
       setApplying(false);
@@ -396,19 +402,8 @@ export default function AnalysisDashboardPage() {
     applyingAnomalyIdsRef.current.add(suggestionId);
     try {
       const res = await applyAnomalyCorrection(activeRunId, suggestionId);
-      setResults((prev) => {
-        if (!prev) return prev;
-        const nextExports = res.cleaned_export
-          ? [res.cleaned_export, ...(prev.cleaned_exports || [])]
-          : prev.cleaned_exports || [];
-        return {
-          ...prev,
-          suggestions: prev.suggestions.map((s) =>
-            s.id === res.suggestion.id ? res.suggestion : s
-          ),
-          cleaned_exports: nextExports,
-        };
-      });
+      const fresh = await getAnalysisResults(activeRunId);
+      setResults(fresh);
       toast.success(res.message, 'Cleaned Dataset Updated');
       return res;
     } catch (err) {
@@ -513,6 +508,15 @@ export default function AnalysisDashboardPage() {
     () => computeAllTabCounts(results?.suggestions || []),
     [results?.suggestions]
   );
+
+  const latestCleanedExport = results?.cleaned_exports?.[0] || null;
+  const latestValidationReport = latestCleanedExport?.validation_report || null;
+  const cleanedUnresolvedDupGroups = Number(
+    latestValidationReport?.duplicate_validation?.remaining_unresolved_groups || 0
+  );
+  const duplicateTabActionableCount = latestValidationReport?.duplicate_validation
+    ? Math.max(tabCounts.duplicate.actionable, cleanedUnresolvedDupGroups)
+    : tabCounts.duplicate.actionable;
 
   const fallbackColumns = useMemo(
     () =>
@@ -703,6 +707,74 @@ export default function AnalysisDashboardPage() {
                 </div>
               )}
 
+            {/* Generalized 4-Way Validation Classification Overview */}
+            {(() => {
+              const sug = results.suggestions || [];
+              const invItems = sug.filter((s) => s.issue_category === 'confirmed_rule_violation');
+              const needsReviewCnt = invItems.filter((s) => {
+                const ref = s.evidence?.reference_values || {};
+                const prop = String(s.proposed_value || '');
+                return (
+                  ref.finding_classification === 'uncertain' ||
+                  ref.uncertain === true ||
+                  prop.startsWith('Needs human review') ||
+                  prop.startsWith('Uncertain')
+                );
+              }).length;
+              const invalidCnt = invItems.length - needsReviewCnt;
+              const anomItems = sug.filter((s) => s.issue_category === 'statistical_anomaly');
+              const verifiedValidAnom = anomItems.filter(
+                (s) =>
+                  s.status === 'verified' ||
+                  s.status === 'verified_legitimate' ||
+                  s.review_status === 'verified_legitimate'
+              ).length;
+              const anomalyCnt = anomItems.length - verifiedValidAnom;
+              const healthyCols = (results.summary_report?.column_quality || []).filter(
+                (c) => c.status === 'Healthy'
+              ).length;
+              const totalCols = results.dataset_columns || (results.summary_report?.column_quality || []).length;
+              return (
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  {[
+                    {
+                      label: 'Invalid',
+                      value: invalidCnt,
+                      sub: 'Confirmed rule/type/format violations',
+                      cls: 'border-rose-200/80 text-rose-700',
+                    },
+                    {
+                      label: 'Anomaly',
+                      value: anomalyCnt,
+                      sub: 'Unusual statistical / rare observations',
+                      cls: 'border-amber-200/80 text-amber-800',
+                    },
+                    {
+                      label: 'Needs Review',
+                      value: needsReviewCnt,
+                      sub: 'Uncertain heuristic / possible variants',
+                      cls: 'border-indigo-200/80 text-indigo-800',
+                    },
+                    {
+                      label: 'Valid',
+                      value: `${healthyCols}/${totalCols} cols`,
+                      sub: `${verifiedValidAnom} verified legitimate extreme(s)`,
+                      cls: 'border-emerald-200/80 text-emerald-700',
+                    },
+                  ].map((card) => (
+                    <div
+                      key={card.label}
+                      className={`rounded-2xl border bg-white/95 px-4 py-3 shadow-card ${card.cls}`}
+                    >
+                      <p className="text-[11px] font-bold uppercase tracking-wider">{card.label}</p>
+                      <p className="mt-0.5 font-mono text-xl font-bold text-[#101828]">{card.value}</p>
+                      <p className="mt-0.5 text-[10px] text-ink-subtle">{card.sub}</p>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
+
             {/* 8 Category-Specific & Consolidated Navigation Tabs */}
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-sky-200/80 bg-white/95 p-2 shadow-card">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -714,7 +786,7 @@ export default function AnalysisDashboardPage() {
                   },
                   {
                     key: 'duplicates',
-                    label: `Duplicate Review (${tabCounts.duplicate.actionable})`,
+                    label: `Duplicate Review (${duplicateTabActionableCount})`,
                   },
                   {
                     key: 'missing_values',
@@ -752,11 +824,12 @@ export default function AnalysisDashboardPage() {
                 ))}
               </div>
 
-              {results.suggestions.some((s) => s.status === 'approved') && (
+              {activeTab !== 'anomalies' &&
+                results.suggestions.some((s) => s.status === 'approved') && (
                 <button
                   type="button"
                   disabled={applying}
-                  onClick={handleApplyCorrections}
+                  onClick={() => handleApplyCorrections()}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-60"
                 >
                   {applying
@@ -788,9 +861,13 @@ export default function AnalysisDashboardPage() {
               <DuplicateReviewPanel
                 suggestions={results.suggestions}
                 duplicateOverview={results.summary_report?.duplicate_overview || {}}
+                latestValidationReport={latestValidationReport}
+                latestCleanedExportId={latestCleanedExport?.id || null}
                 onDuplicateAction={handleDuplicateAction}
                 onRescanDuplicates={handleRescanDuplicates}
                 onBulkDecide={handleBulkDecision}
+                onReanalyzeCleaned={handleReanalyzeCleaned}
+                reanalyzing={reanalyzing}
               />
             )}
 
@@ -832,10 +909,13 @@ export default function AnalysisDashboardPage() {
                 anomalyOverview={results.summary_report?.anomaly_overview || {}}
                 modelConfig={results.summary_report?.anomaly_model_config || {}}
                 cleanedExports={results.cleaned_exports || []}
+                applying={applying}
+                onApplyChanges={() => handleApplyCorrections({ includeAnomalyReviews: true })}
                 onAnomalyAction={handleAnomalyAction}
                 onApplyAnomalyCorrection={handleApplyAnomalyCorrection}
                 onBulkAnomalyAction={handleBulkAnomalyAction}
                 onRescanAnomalies={handleRescanAnomalies}
+                onDownloadCleaned={handleDownloadCleaned}
                 onReanalyzeCleaned={handleReanalyzeCleaned}
                 reanalyzing={reanalyzing}
               />
@@ -849,7 +929,7 @@ export default function AnalysisDashboardPage() {
                 geminiStatus={results.summary_report?.gemini_status || 'not_configured'}
                 onDecide={handleDecision}
                 onBulkDecide={handleBulkDecision}
-                onApplyCorrections={handleApplyCorrections}
+                onApplyCorrections={() => handleApplyCorrections()}
                 onDownloadCleaned={handleDownloadCleaned}
                 onReanalyzeCleaned={handleReanalyzeCleaned}
                 applying={applying}

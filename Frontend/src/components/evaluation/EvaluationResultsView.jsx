@@ -37,6 +37,72 @@ function numPctLabel(val) {
   return `${Number(val).toFixed(2)}%`;
 }
 
+function formatBytes(bytes) {
+  if (bytes === null || bytes === undefined || Number.isNaN(Number(bytes))) return 'N/A';
+  const b = Number(bytes);
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function ConfusionMatrixCard({ title, matrix, labels }) {
+  if (!Array.isArray(matrix) || matrix.length === 0) return null;
+  const displayLabels =
+    Array.isArray(labels) && labels.length === matrix.length
+      ? labels
+      : matrix.map((_, i) => `C${i}`);
+  return (
+    <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-5 shadow-card">
+      <h4 className="text-xs font-bold uppercase tracking-wider text-[#101828]">{title}</h4>
+      <div className="mt-3 overflow-x-auto">
+        <table className="min-w-full border-collapse text-center text-xs">
+          <thead>
+            <tr>
+              <th className="border border-sky-100 bg-[#F5FAFF] px-2.5 py-1.5 text-left text-[11px] font-semibold text-ink-subtle">
+                Actual \ Pred
+              </th>
+              {displayLabels.map((lbl) => (
+                <th
+                  key={lbl}
+                  className="border border-sky-100 bg-[#F5FAFF] px-2.5 py-1.5 font-mono text-[11px] font-semibold text-[#101828]"
+                >
+                  {lbl}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {matrix.map((row, rIdx) => (
+              <tr key={rIdx}>
+                <td className="border border-sky-100 bg-[#F5FAFF] px-2.5 py-1.5 text-left font-mono text-[11px] font-semibold text-[#101828]">
+                  {displayLabels[rIdx]}
+                </td>
+                {row.map((cellVal, cIdx) => {
+                  const isDiag = rIdx === cIdx;
+                  return (
+                    <td
+                      key={cIdx}
+                      className={`border border-sky-100 px-2.5 py-1.5 font-mono font-bold ${
+                        isDiag
+                          ? 'bg-emerald-50 text-emerald-800'
+                          : cellVal > 0
+                            ? 'bg-rose-50/70 text-rose-800'
+                            : 'text-ink-muted'
+                      }`}
+                    >
+                      {cellVal}
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 export default function EvaluationResultsView({
   evaluation,
   activeSection,
@@ -48,7 +114,16 @@ export default function EvaluationResultsView({
   const pres = evaluation?.preservation_metrics || {};
   const eff = evaluation?.efficiency_metrics || {};
   const ml = evaluation?.model_performance_metrics || {};
+  const modMetrics = evaluation?.modality_metrics || {};
   const limitations = evaluation?.limitations || [];
+  const byModality = det?.by_modality || modMetrics?.detection_by_modality || {};
+  const modalityKeys = Object.keys(byModality);
+  const agentStates = evaluation?.agent_states || {};
+  const pipelineAgents = evaluation?.pipeline_agents || Object.keys(agentStates);
+  const isMultimodalView =
+    evaluation?.dataset_type === 'multimodal' ||
+    (evaluation?.detected_modalities || []).length > 1 ||
+    modalityKeys.length > 1;
 
   const detAgentsList = useMemo(() => {
     const agentsMap = det?.agents || {};
@@ -98,6 +173,13 @@ export default function EvaluationResultsView({
 
   const ov = det?.overall || {};
 
+  const artifacts = evaluation.artifacts || evaluation.modality_metrics?.artifacts || {};
+  const corruptedArtifactName = artifacts.corrupted_input_filename || evaluation.dataset_name;
+  const cleanRefArtifactName = artifacts.clean_reference_filename || null;
+  const cleanedOutArtifactName = artifacts.cleaned_output_filename || null;
+  const hasComputedCorrectionAccuracy =
+    Boolean(corr.available) && corr.correction_accuracy != null;
+
   const overviewCards = [
     {
       label: 'Detection Precision',
@@ -122,10 +204,12 @@ export default function EvaluationResultsView({
     },
     {
       label: 'Correction Accuracy',
-      value: corr.available ? numPctLabel(corr.correction_accuracy) : 'Unavailable',
-      sub: corr.available
+      value: hasComputedCorrectionAccuracy ? numPctLabel(corr.correction_accuracy) : 'Unavailable',
+      sub: hasComputedCorrectionAccuracy
         ? `${corr.correct_corrections}/${corr.total_evaluated_corrections} applied correct`
-        : `${corr.total_suggested_corrections || 0} suggested`,
+        : corr.available
+          ? 'Needs cleaned output'
+          : `${corr.total_suggested_corrections || 0} suggested`,
       icon: ShieldCheck,
       accent: 'text-emerald-700',
     },
@@ -149,12 +233,16 @@ export default function EvaluationResultsView({
     },
   ];
 
+  const effectiveSection =
+    activeSection === 'multimodal' && !isMultimodalView ? 'detection' : activeSection;
+
   const sectionTabs = [
     { key: 'detection', label: 'Detection Performance' },
     { key: 'corrections', label: 'Correction Evaluation' },
     { key: 'preservation', label: 'Data Preservation' },
     { key: 'efficiency', label: 'Processing Efficiency' },
     { key: 'ml', label: 'ML Model Comparison' },
+    ...(isMultimodalView ? [{ key: 'multimodal', label: 'Multimodal Results' }] : []),
   ];
 
   return (
@@ -166,6 +254,29 @@ export default function EvaluationResultsView({
             <span className="rounded-full bg-[#EAF6FF] px-3 py-0.5 font-mono text-[11px] font-semibold text-sky-800">
               Evaluation #{evaluation.id}
             </span>
+            {evaluation.dataset_type && (
+              <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold uppercase text-indigo-800 ring-1 ring-indigo-200">
+                {evaluation.dataset_type}
+              </span>
+            )}
+            {(evaluation.detected_modalities || []).length > 1 && (
+              <span className="rounded-full bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700">
+                {evaluation.detected_modalities.join(' + ')}
+              </span>
+            )}
+            {evaluation.pipeline_name && (
+              <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700">
+                {evaluation.pipeline_name}
+              </span>
+            )}
+            {(evaluation.evaluation_mode === 'completed_run' || evaluation.source_analysis_run_id != null) && (
+              <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-800 ring-1 ring-emerald-200">
+                Pipeline Run #{evaluation.source_analysis_run_id ?? evaluation.analysis_run_id}
+                {(evaluation.source_cleaned_export_id ?? evaluation.cleaned_export_id) != null
+                  ? ` · Export #${evaluation.source_cleaned_export_id ?? evaluation.cleaned_export_id}`
+                  : ' · Uncleaned'}
+              </span>
+            )}
             <span
               className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
                 evaluation.has_ground_truth
@@ -173,7 +284,9 @@ export default function EvaluationResultsView({
                   : 'bg-amber-50 text-amber-800 ring-1 ring-amber-200'
               }`}
             >
-              {evaluation.has_ground_truth ? 'Ground-Truth Verified' : 'No Ground Truth (Partial Metrics)'}
+              {evaluation.has_ground_truth
+                ? `Ground-Truth Verified (${evaluation.annotation_source || 'verified'})`
+                : 'No Ground Truth (Partial Metrics)'}
             </span>
           </div>
           <h2 className="mt-1.5 text-lg font-bold text-[#101828]">{evaluation.dataset_name}</h2>
@@ -181,6 +294,20 @@ export default function EvaluationResultsView({
             {evaluation.dataset_rows} rows &times; {evaluation.dataset_columns} columns &bull; Evaluated{' '}
             {formatDateTime(evaluation.created_at)}
           </p>
+          <div className="mt-2.5 flex flex-wrap gap-2 text-[11px]">
+            <span className="rounded-lg border border-sky-200 bg-[#F5FAFF] px-2.5 py-1 font-medium text-[#101828]">
+              <span className="font-semibold text-sky-800">Corrupted Input:</span>{' '}
+              <span className="font-mono">{corruptedArtifactName}</span>
+            </span>
+            <span className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1 font-medium text-[#101828]">
+              <span className="font-semibold text-emerald-800">Clean Reference:</span>{' '}
+              <span className="font-mono">{cleanRefArtifactName || 'Not provided'}</span>
+            </span>
+            <span className="rounded-lg border border-violet-200 bg-violet-50/70 px-2.5 py-1 font-medium text-[#101828]">
+              <span className="font-semibold text-violet-800">AI-Cleaned Output:</span>{' '}
+              <span className="font-mono">{cleanedOutArtifactName || 'Not provided'}</span>
+            </span>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -250,7 +377,7 @@ export default function EvaluationResultsView({
             type="button"
             onClick={() => onSectionChange(tab.key)}
             className={`rounded-xl px-4 py-2 text-xs font-semibold transition-all ${
-              activeSection === tab.key
+              effectiveSection === tab.key
                 ? 'bg-[#101828] text-white shadow-sm'
                 : 'text-ink-muted hover:bg-[#EAF6FF] hover:text-[#101828]'
             }`}
@@ -261,7 +388,7 @@ export default function EvaluationResultsView({
       </div>
 
       {/* Section 1: Detection Performance */}
-      {activeSection === 'detection' && (
+      {effectiveSection === 'detection' && (
         <div className="space-y-5">
           {!det.available ? (
             <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-8 text-center shadow-card">
@@ -272,7 +399,24 @@ export default function EvaluationResultsView({
               <p className="mx-auto mt-1 max-w-xl text-xs text-ink-muted">{det.reason}</p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+            <div className="space-y-5">
+              {(det.partial_ground_truth || (det.inapplicable_issue_types || []).length > 0) && (
+                <div className="rounded-2xl border border-sky-200 bg-[#F4FAFF] p-4 text-xs text-sky-900">
+                  {det.partial_ground_truth && (
+                    <p className="font-semibold">
+                      Partial Ground Truth: annotations cover a subset of detected categories or modalities.
+                    </p>
+                  )}
+                  {(det.inapplicable_issue_types || []).length > 0 && (
+                    <p className="mt-1 text-sky-800">
+                      Excluded inapplicable GT issue types for this modality:{' '}
+                      <code>{det.inapplicable_issue_types.join(', ')}</code>
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
               <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-6 shadow-card lg:col-span-6">
                 <h3 className="text-sm font-bold text-[#101828]">
                   Precision, Recall &amp; F1-Score by Agent (%)
@@ -317,7 +461,19 @@ export default function EvaluationResultsView({
                     <tbody className="divide-y divide-slate-100">
                       {detAgentsList.map((a) => (
                         <tr key={a.agent_key}>
-                          <td className="px-3 py-2.5 font-semibold text-[#101828]">{a.label}</td>
+                          <td className="px-3 py-2.5 font-semibold text-[#101828]">
+                            {a.label}
+                            {a.pre_existing_missing_count > 0 && (
+                              <span className="ml-1.5 rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                                {a.pre_existing_missing_count} pre-existing
+                              </span>
+                            )}
+                            {a.pre_existing_outlier_count > 0 && (
+                              <span className="ml-1.5 rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                                {a.pre_existing_outlier_count} clean outliers
+                              </span>
+                            )}
+                          </td>
                           <td className="px-3 py-2.5 font-mono text-emerald-700">{a.tp}</td>
                           <td className="px-3 py-2.5 font-mono text-rose-700">{a.fp}</td>
                           <td className="px-3 py-2.5 font-mono text-amber-700">{a.fn}</td>
@@ -340,12 +496,114 @@ export default function EvaluationResultsView({
                 </div>
               </div>
             </div>
+
+              {(det.pre_existing_missing?.total ?? 0) > 0 && (
+                <div className="rounded-2xl border border-sky-200/80 bg-[#F8FBFF] p-5 shadow-card">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-[#101828]">
+                        Pre-Existing Missing Values (Excluded from Detection False Positives)
+                      </h3>
+                      <p className="mt-0.5 text-xs text-ink-muted">
+                        Missing in both Clean Reference and Corrupted Input; detected by Missing Value Agent (
+                        {det.pre_existing_missing.raw_missing_detected_total} total) but not counted as injected error
+                        False Positives.
+                      </p>
+                    </div>
+                    <span className="rounded-full bg-sky-100 px-3 py-1 font-mono text-xs font-bold text-sky-900">
+                      {det.pre_existing_missing.total} pre-existing
+                    </span>
+                  </div>
+                  {Object.keys(det.pre_existing_missing.by_column || {}).length > 0 && (
+                    <div className="mt-3 flex flex-wrap gap-2 text-xs">
+                      {Object.entries(det.pre_existing_missing.by_column).map(([col, cnt]) => (
+                        <span
+                          key={col}
+                          className="rounded-lg border border-sky-200 bg-white px-3 py-1.5 font-mono font-semibold text-[#101828]"
+                        >
+                          {col}: {cnt}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {(det.pre_existing_outliers?.total ?? 0) > 0 && (
+                <div className="rounded-2xl border border-indigo-200/80 bg-[#F8FAFF] p-5 shadow-card">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-[#101828]">
+                        Legitimate Statistical Outliers (Excluded from Anomaly False Positives)
+                      </h3>
+                      <p className="mt-0.5 text-xs text-ink-muted">
+                        Extreme observations identical to the Clean Reference Dataset; surfaced in the Anomalies tab (
+                        {det.pre_existing_outliers.raw_anomalies_detected_total} total) but not counted as injected
+                        corruption False Positives.
+                      </p>
+                    </div>
+                    <span className="rounded-full bg-indigo-100 px-3 py-1 font-mono text-xs font-bold text-indigo-900">
+                      {det.pre_existing_outliers.total} clean outliers
+                    </span>
+                  </div>
+                  {Object.keys(det.pre_existing_outliers.by_column || {}).length > 0 && (
+                    <div className="mt-3 flex flex-wrap gap-2 text-xs">
+                      {Object.entries(det.pre_existing_outliers.by_column).map(([col, cnt]) => (
+                        <span
+                          key={col}
+                          className="rounded-lg border border-indigo-200 bg-white px-3 py-1.5 font-mono font-semibold text-[#101828]"
+                        >
+                          {col}: {cnt}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+            {modalityKeys.length > 0 && (
+              <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-6 shadow-card">
+                <h3 className="text-sm font-bold text-[#101828]">Modality-Wise Detection Breakdown</h3>
+                <div className="mt-3 overflow-x-auto">
+                  <table className="min-w-full divide-y divide-sky-100 text-left text-xs">
+                    <thead className="bg-[#F5FAFF] text-ink-subtle">
+                      <tr>
+                        <th className="px-3 py-2 font-semibold">Modality</th>
+                        <th className="px-3 py-2 font-semibold">TP</th>
+                        <th className="px-3 py-2 font-semibold">FP</th>
+                        <th className="px-3 py-2 font-semibold">FN</th>
+                        <th className="px-3 py-2 font-semibold">Precision</th>
+                        <th className="px-3 py-2 font-semibold">Recall</th>
+                        <th className="px-3 py-2 font-semibold">F1</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {modalityKeys.map((mod) => {
+                        const mrow = byModality[mod] || {};
+                        return (
+                          <tr key={mod}>
+                            <td className="px-3 py-2 font-semibold uppercase text-[#101828]">{mod}</td>
+                            <td className="px-3 py-2 font-mono text-emerald-700">{mrow.tp ?? 0}</td>
+                            <td className="px-3 py-2 font-mono text-rose-700">{mrow.fp ?? 0}</td>
+                            <td className="px-3 py-2 font-mono text-amber-700">{mrow.fn ?? 0}</td>
+                            <td className="px-3 py-2 font-mono">{pctLabel(mrow.precision)}</td>
+                            <td className="px-3 py-2 font-mono">{pctLabel(mrow.recall)}</td>
+                            <td className="px-3 py-2 font-mono font-bold">{pctLabel(mrow.f1_score)}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
           )}
         </div>
       )}
 
       {/* Section 2: Correction Evaluation */}
-      {activeSection === 'corrections' && (
+      {effectiveSection === 'corrections' && (
         <div className="space-y-5">
           {!corr.available ? (
             <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-8 text-center shadow-card">
@@ -357,16 +615,30 @@ export default function EvaluationResultsView({
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-4">
+              {!hasComputedCorrectionAccuracy && corr.reason && (
+                <div className="rounded-2xl border border-amber-200/80 bg-amber-50/70 px-4 py-3 text-xs text-amber-900">
+                  <span className="font-semibold">Correction Accuracy Unavailable:</span> {corr.reason}
+                </div>
+              )}
+              <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-5">
                 {[
                   { label: 'Total Evaluated Corrections', value: corr.total_evaluated_corrections, accent: 'text-[#101828]' },
-                  { label: 'Correct Corrections', value: corr.correct_corrections, accent: 'text-emerald-700' },
+                  {
+                    label: 'Correction Accuracy (Clean Ref)',
+                    value: hasComputedCorrectionAccuracy ? numPctLabel(corr.correction_accuracy) : 'Unavailable',
+                    accent: 'text-emerald-700',
+                  },
+                  {
+                    label: 'User Approval Rate',
+                    value: corr.approval_rate_pct != null ? numPctLabel(corr.approval_rate_pct) : 'N/A',
+                    accent: 'text-sky-700',
+                  },
                   { label: 'Incorrect Corrections', value: corr.incorrect_corrections_count, accent: 'text-rose-700' },
                   { label: 'Unresolved GT Errors', value: corr.unresolved_errors_count, accent: 'text-amber-700' },
                 ].map((c) => (
                   <div key={c.label} className="rounded-2xl border border-sky-200/80 bg-white/95 p-4 shadow-card">
                     <p className="text-[11px] font-semibold text-ink-subtle">{c.label}</p>
-                    <p className={`mt-1 font-mono text-2xl font-bold ${c.accent}`}>{c.value}</p>
+                    <p className={`mt-1 font-mono text-xl font-bold ${c.accent}`}>{c.value}</p>
                   </div>
                 ))}
               </div>
@@ -437,6 +709,37 @@ export default function EvaluationResultsView({
                 </div>
               </div>
 
+              {corr.duplicate_correction_metrics &&
+                (corr.duplicate_correction_metrics.total_gt_duplicate_groups > 0 ||
+                  corr.duplicate_correction_metrics.evaluated_groups > 0) && (
+                  <div className="rounded-2xl border border-sky-200/80 bg-[#F5FAFF]/80 p-4 shadow-card">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs font-bold uppercase tracking-wider text-sky-900">
+                        Duplicate Correction Accuracy (Evaluated Separately)
+                      </p>
+                      <span className="rounded-full bg-white px-2.5 py-0.5 font-mono text-xs font-bold text-[#101828] ring-1 ring-sky-200">
+                        {numPctLabel(corr.duplicate_correction_metrics.accuracy_pct)}
+                      </span>
+                    </div>
+                    <div className="mt-2 flex flex-wrap gap-4 text-xs text-ink-muted">
+                      <span>
+                        GT Groups: <strong className="font-mono text-[#101828]">{corr.duplicate_correction_metrics.total_gt_duplicate_groups}</strong>
+                      </span>
+                      <span>
+                        Correctly Deduplicated: <strong className="font-mono text-emerald-700">{corr.duplicate_correction_metrics.correctly_deduplicated_groups}</strong>
+                      </span>
+                      <span>
+                        Redundant Rows Removed: <strong className="font-mono text-emerald-700">{corr.duplicate_correction_metrics.correctly_removed_rows}</strong>
+                      </span>
+                      {corr.duplicate_correction_metrics.incorrect_or_unremoved_groups > 0 && (
+                        <span>
+                          Incomplete/Unremoved: <strong className="font-mono text-rose-700">{corr.duplicate_correction_metrics.incorrect_or_unremoved_groups}</strong>
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
               {(corr.incorrect_corrections?.length > 0 || corr.unresolved_errors?.length > 0) && (
                 <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
                   {corr.incorrect_corrections?.length > 0 && (
@@ -448,7 +751,10 @@ export default function EvaluationResultsView({
                         {corr.incorrect_corrections.map((item, idx) => (
                           <div key={idx} className="border-b border-rose-100 py-2">
                             <span className="font-mono font-semibold">
-                              Row {item.row_number} &bull; {item.column_name || 'Row'}
+                              {item.record_id ? `ID ${item.record_id}` : ''}
+                              {item.record_id && item.row_number ? ' · ' : ''}
+                              {item.row_number ? `Row ${item.row_number}` : item.asset_path || 'Item'} &bull;{' '}
+                              {item.column_name || item.asset_path || 'Record'}
                             </span>
                             <p className="text-ink-muted">
                               Applied: <code>{item.corrected_value}</code> | Expected:{' '}
@@ -468,7 +774,9 @@ export default function EvaluationResultsView({
                         {corr.unresolved_errors.map((item, idx) => (
                           <div key={idx} className="border-b border-amber-100 py-2">
                             <span className="font-mono font-semibold">
-                              [{item.error_type}] Row {item.row_number} &bull; {item.column_name || 'Row'}
+                              [{item.error_type}]{' '}
+                              {item.row_number ? `Row ${item.row_number}` : item.asset_path || 'Item'} &bull;{' '}
+                              {item.column_name || item.asset_path || 'Record'}
                             </span>
                             <p className="text-ink-muted">
                               Corrupted: <code>{item.corrupted_value ?? 'null'}</code> | Expected:{' '}
@@ -487,7 +795,7 @@ export default function EvaluationResultsView({
       )}
 
       {/* Section 3: Data Preservation */}
-      {activeSection === 'preservation' && (
+      {effectiveSection === 'preservation' && (
         <div className="space-y-5">
           {!pres.available ? (
             <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-8 text-center shadow-card">
@@ -542,11 +850,120 @@ export default function EvaluationResultsView({
                   <div className="mt-3 max-h-60 overflow-auto text-xs">
                     {pres.modified_valid_cells.map((m, idx) => (
                       <div key={idx} className="border-b border-rose-100 py-2 font-mono">
-                        Row {m.row_number} &bull; {m.column_name}: {m.original_value} &rarr;{' '}
-                        {m.cleaned_value}
+                        {m.record_id ? `ID ${m.record_id} · ` : ''}Row {m.row_number} &bull; {m.column_name}:{' '}
+                        {m.original_value} &rarr; {m.cleaned_value}
+                        {m.is_pre_existing_missing ? ' (pre-existing missing imputed)' : ''}
                       </div>
                     ))}
                   </div>
+                </div>
+              )}
+
+              {(pres.record_alignment ||
+                pres.unintended_deleted_records?.length > 0 ||
+                pres.correctly_removed_records?.length > 0 ||
+                pres.added_records?.length > 0 ||
+                pres.ambiguous_matches?.length > 0) && (
+                <div className="rounded-2xl border border-sky-200/80 bg-white p-5 shadow-card">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-sky-900">
+                      Record Alignment &amp; Structural Changes
+                    </h4>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {pres.record_alignment?.alignment_mode && (
+                        <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-indigo-800">
+                          Strategy: {pres.record_alignment.alignment_mode}
+                          {pres.record_alignment.alignment_accuracy != null
+                            ? ` (${pres.record_alignment.alignment_accuracy}%)`
+                            : ''}
+                        </span>
+                      )}
+                      {pres.record_alignment?.key_columns?.length > 0 && (
+                        <span className="rounded-full bg-sky-50 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-sky-800">
+                          Key: {pres.record_alignment.key_columns.join(', ')}
+                          {pres.record_alignment.reordered ? ' (reordered rows aligned)' : ''}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="mt-3 grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-5">
+                    <div className="rounded-xl bg-emerald-50/70 px-3 py-2">
+                      <p className="text-[10px] font-semibold uppercase text-emerald-800">Correctly Removed</p>
+                      <p className="font-mono text-sm font-bold text-emerald-900">
+                        {pres.correctly_removed_records_count ?? 0}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-rose-50/70 px-3 py-2">
+                      <p className="text-[10px] font-semibold uppercase text-rose-800">Unintended Deletions</p>
+                      <p className="font-mono text-sm font-bold text-rose-900">
+                        {pres.unintended_deleted_rows_count ?? 0}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-amber-50/70 px-3 py-2">
+                      <p className="text-[10px] font-semibold uppercase text-amber-800">Newly Added</p>
+                      <p className="font-mono text-sm font-bold text-amber-900">
+                        {pres.newly_added_records_count ?? pres.added_records_count ?? 0}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-slate-100 px-3 py-2">
+                      <p className="text-[10px] font-semibold uppercase text-slate-700">Unmatched</p>
+                      <p className="font-mono text-sm font-bold text-slate-900">
+                        {pres.unmatched_records_count ?? 0}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-violet-50/70 px-3 py-2">
+                      <p className="text-[10px] font-semibold uppercase text-violet-800">Ambiguous Matches</p>
+                      <p className="font-mono text-sm font-bold text-violet-900">
+                        {pres.ambiguous_matches_count ?? 0}
+                      </p>
+                    </div>
+                  </div>
+                  {(pres.unintended_deleted_records?.length > 0 || pres.added_records?.length > 0 || pres.ambiguous_matches?.length > 0) && (
+                    <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2 text-xs">
+                      {pres.unintended_deleted_records?.length > 0 && (
+                        <div>
+                          <p className="font-semibold text-rose-800">
+                            Deleted Records ({pres.unintended_deleted_rows_count})
+                          </p>
+                          <div className="mt-1 max-h-40 overflow-auto font-mono text-ink-muted">
+                            {pres.unintended_deleted_records.map((d, idx) => (
+                              <div key={idx} className="border-b border-rose-100 py-1">
+                                {d.record_id ? `ID ${d.record_id} · ` : ''}Row {d.row_number}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {pres.added_records?.length > 0 && (
+                        <div>
+                          <p className="font-semibold text-amber-800">
+                            Added / Unexpected Records ({pres.added_records_count ?? pres.added_records.length})
+                          </p>
+                          <div className="mt-1 max-h-40 overflow-auto font-mono text-ink-muted">
+                            {pres.added_records.map((a, idx) => (
+                              <div key={idx} className="border-b border-amber-100 py-1">
+                                {a.record_id ? `ID ${a.record_id} · ` : ''}Cleaned Row {a.cleaned_row_number} ({a.reason})
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {pres.ambiguous_matches?.length > 0 && (
+                        <div className="sm:col-span-2">
+                          <p className="font-semibold text-violet-800">
+                            Ambiguous Alignment Ties ({pres.ambiguous_matches_count})
+                          </p>
+                          <div className="mt-1 max-h-32 overflow-auto font-mono text-ink-muted">
+                            {pres.ambiguous_matches.map((am, idx) => (
+                              <div key={idx} className="border-b border-violet-100 py-1">
+                                Row {am.original_row_number} &harr; Cleaned {(am.candidate_cleaned_rows || []).join(', ')} ({am.reason})
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </>
@@ -555,27 +972,65 @@ export default function EvaluationResultsView({
       )}
 
       {/* Section 4: Processing Efficiency */}
-      {activeSection === 'efficiency' && (
+      {effectiveSection === 'efficiency' && (
         <div className="space-y-5">
-          <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-4">
+          {!eff.available && eff.reason && (
+            <div className="rounded-2xl border border-amber-200 bg-amber-50/75 p-4 text-xs text-amber-900">
+              <p className="font-semibold">Persisted Execution Telemetry Unavailable</p>
+              <p className="mt-0.5">{eff.reason}</p>
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-6">
             {[
-              { label: 'Total Processing Time', value: `${eff.total_processing_time_ms} ms` },
               {
-                label: 'Peak Memory (Python Heap)',
-                value: eff.peak_memory_mb != null ? `${eff.peak_memory_mb} MB` : 'Unavailable',
+                label: 'Wall-Clock Time',
+                value: eff.available
+                  ? `${eff.parallel_wall_time_ms ?? eff.total_processing_time_ms} ms`
+                  : 'Unavailable',
+              },
+              {
+                label: 'Python Heap Peak',
+                value: (eff.heap_memory_mb ?? eff.peak_memory_mb) != null
+                  ? `${eff.heap_memory_mb ?? eff.peak_memory_mb} MB`
+                  : 'Unavailable',
+              },
+              {
+                label: 'Process Memory (RSS)',
+                value: eff.process_memory_mb != null ? `${eff.process_memory_mb} MB` : 'Unavailable',
+              },
+              {
+                label: 'Dataset Size',
+                value: eff.dataset_size_bytes != null ? formatBytes(eff.dataset_size_bytes) : `${eff.items_processed ?? eff.dataset_rows} items`,
               },
               { label: 'Errors Detected', value: eff.errors_detected },
               {
-                label: 'Corrections Applied',
-                value: `${eff.corrections_applied} / ${eff.corrections_suggested}`,
+                label: 'Failed Agents',
+                value: (eff.failed_agents || []).length,
               },
             ].map((c) => (
               <div key={c.label} className="rounded-2xl border border-sky-200/80 bg-white/95 p-4 shadow-card">
                 <p className="text-[11px] font-semibold text-ink-subtle">{c.label}</p>
-                <p className="mt-1 font-mono text-2xl font-bold text-[#101828]">{c.value}</p>
+                <p className="mt-1 font-mono text-xl font-bold text-[#101828]">{c.value}</p>
               </div>
             ))}
           </div>
+
+          {(eff.failed_agents || []).length > 0 && (
+            <div className="rounded-2xl border border-rose-200 bg-rose-50/75 p-4 text-xs text-rose-900">
+              <p className="font-bold uppercase tracking-wider text-rose-800">
+                Agent Execution Errors ({eff.failed_agents.join(', ')})
+              </p>
+              {(eff.execution_errors || []).length > 0 && (
+                <ul className="mt-1.5 list-disc space-y-0.5 pl-4">
+                  {eff.execution_errors.map((errItem, idx) => (
+                    <li key={idx}>
+                      <strong>{errItem.agent}:</strong> {errItem.error}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
             <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-6 shadow-card">
@@ -620,7 +1075,7 @@ export default function EvaluationResultsView({
       )}
 
       {/* Section 5: Downstream ML Performance */}
-      {activeSection === 'ml' && (
+      {effectiveSection === 'ml' && (
         <div className="space-y-5">
           {!ml.available ? (
             <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-8 text-center shadow-card">
@@ -631,7 +1086,8 @@ export default function EvaluationResultsView({
               <p className="mx-auto mt-1 max-w-xl text-xs text-ink-muted">{ml.reason}</p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+            <>
+              <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
               <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-6 shadow-card lg:col-span-6">
                 <div className="flex items-center justify-between">
                   <div>
@@ -704,6 +1160,103 @@ export default function EvaluationResultsView({
                     </tbody>
                   </table>
                 </div>
+              </div>
+            </div>
+
+            {(ml.before_confusion_matrix || ml.after_confusion_matrix || ml.confusion_matrix) && (
+              <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+                <ConfusionMatrixCard
+                  title="Before Cleaning Confusion Matrix"
+                  matrix={ml.before_confusion_matrix}
+                  labels={ml.class_labels}
+                />
+                <ConfusionMatrixCard
+                  title="After Cleaning Confusion Matrix"
+                  matrix={ml.after_confusion_matrix || ml.confusion_matrix}
+                  labels={ml.class_labels}
+                />
+              </div>
+            )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Section 6: Multimodal Results */}
+      {effectiveSection === 'multimodal' && isMultimodalView && (
+        <div className="space-y-5">
+          <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-6 shadow-card">
+            <h3 className="text-sm font-bold text-[#101828]">
+              Multimodal Pipeline &amp; Modality Breakdown
+            </h3>
+            <p className="mt-1 text-xs text-ink-muted">
+              Modalities detected: <strong>{(evaluation.detected_modalities || []).join(', ') || evaluation.dataset_type}</strong> &bull; Pipeline:{' '}
+              <strong>{evaluation.pipeline_name || 'Multimodal Pipeline'}</strong>
+            </p>
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+              {Object.entries(modMetrics.issue_counts_by_modality || {}).map(([mod, cnt]) => (
+                <div key={mod} className="rounded-xl border border-sky-100 bg-[#F7FBFF] p-4">
+                  <p className="text-[11px] font-semibold uppercase text-ink-subtle">{mod} Issues</p>
+                  <p className="mt-1 font-mono text-2xl font-bold text-[#101828]">{cnt}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {modalityKeys.length > 0 && (
+            <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-6 shadow-card">
+              <h3 className="text-sm font-bold text-[#101828]">Per-Modality Ground-Truth Scores</h3>
+              <div className="mt-3 overflow-x-auto">
+                <table className="min-w-full divide-y divide-sky-100 text-left text-xs">
+                  <thead className="bg-[#F5FAFF] text-ink-subtle">
+                    <tr>
+                      <th className="px-3 py-2 font-semibold">Modality</th>
+                      <th className="px-3 py-2 font-semibold">TP</th>
+                      <th className="px-3 py-2 font-semibold">FP</th>
+                      <th className="px-3 py-2 font-semibold">FN</th>
+                      <th className="px-3 py-2 font-semibold">Precision</th>
+                      <th className="px-3 py-2 font-semibold">Recall</th>
+                      <th className="px-3 py-2 font-semibold">F1</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {modalityKeys.map((mod) => {
+                      const mrow = byModality[mod] || {};
+                      return (
+                        <tr key={mod}>
+                          <td className="px-3 py-2 font-semibold uppercase text-[#101828]">{mod}</td>
+                          <td className="px-3 py-2 font-mono text-emerald-700">{mrow.tp ?? 0}</td>
+                          <td className="px-3 py-2 font-mono text-rose-700">{mrow.fp ?? 0}</td>
+                          <td className="px-3 py-2 font-mono text-amber-700">{mrow.fn ?? 0}</td>
+                          <td className="px-3 py-2 font-mono">{pctLabel(mrow.precision)}</td>
+                          <td className="px-3 py-2 font-mono">{pctLabel(mrow.recall)}</td>
+                          <td className="px-3 py-2 font-mono font-bold">{pctLabel(mrow.f1_score)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {pipelineAgents.length > 0 && (
+            <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-6 shadow-card">
+              <h3 className="text-sm font-bold text-[#101828]">Executed Modality Agents</h3>
+              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {pipelineAgents.map((name) => {
+                  const info = agentStates[name] || {};
+                  return (
+                    <div key={name} className="rounded-xl border border-sky-100 bg-[#F7FBFF] p-3.5 text-xs">
+                      <p className="font-semibold text-[#101828]">{name}</p>
+                      <p className="mt-1 text-ink-muted">
+                        Status: <strong className="capitalize">{info.status || 'completed'}</strong>
+                        {info.issues_found != null ? ` · Findings: ${info.issues_found}` : ''}
+                        {info.duration_ms != null ? ` · ${info.duration_ms} ms` : ''}
+                      </p>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}

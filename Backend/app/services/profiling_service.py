@@ -12,9 +12,10 @@ from app.schemas.dataset import ColumnSchema
 from app.utils.validators import (
     DatasetValidationError,
     decode_csv_text,
+    detect_csv_delimiter_from_bytes,
     extract_and_validate_extension,
+    inspect_csv_structure,
     sanitize_display_filename,
-    validate_csv_structure,
     validate_file_size,
     validate_headers,
     validate_magic_bytes_and_content,
@@ -34,6 +35,8 @@ class ProfiledDataset:
     total_columns: int
     columns: List[ColumnSchema]
     preview_rows: List[Dict[str, Any]]
+    csv_delimiter: Optional[str] = None
+    csv_delimiter_label: Optional[str] = None
 
 
 def _friendly_dtype(series: pd.Series) -> str:
@@ -102,15 +105,22 @@ def _extract_columns_and_rows(
 
 
 def _read_dataframe_from_bytes(
-    content: bytes, file_type: str, encoding: Optional[str] = None
+    content: bytes,
+    file_type: str,
+    encoding: Optional[str] = None,
+    delimiter: Optional[str] = None,
 ) -> pd.DataFrame:
     """Parse validated CSV or XLSX bytes into a Pandas DataFrame without altering raw data."""
     try:
         if file_type == "csv":
-            enc = encoding or decode_csv_text(content)[1]
+            _, auto_enc, det = detect_csv_delimiter_from_bytes(content, explicit_delimiter=delimiter)
+            enc = encoding or auto_enc
             df = pd.read_csv(
                 io.BytesIO(content),
                 encoding=enc,
+                sep=det.delimiter,
+                quotechar='"',
+                doublequote=True,
                 on_bad_lines="error",
             )
         elif file_type in {"xlsx", "xls"}:
@@ -153,6 +163,8 @@ def validate_and_profile_bytes(
     max_bytes: int,
     max_mb: int,
     preview_limit: int = 20,
+    explicit_delimiter: Optional[str] = None,
+    reject_ambiguous_delimiter: bool = False,
 ) -> ProfiledDataset:
     """Validate uploaded file completely and extract metadata + limited preview."""
     display_name = sanitize_display_filename(raw_filename)
@@ -161,14 +173,25 @@ def validate_and_profile_bytes(
     validate_magic_bytes_and_content(content, file_type)
 
     encoding: Optional[str] = None
+    csv_delim: Optional[str] = None
+    csv_delim_label: Optional[str] = None
     if file_type == "csv":
-        encoding = validate_csv_structure(content)
+        encoding, det = inspect_csv_structure(content, explicit_delimiter=explicit_delimiter)
+        if reject_ambiguous_delimiter and det.is_ambiguous:
+            raise DatasetValidationError(det.reason)
+        csv_delim = det.delimiter
+        csv_delim_label = det.delimiter_label
     elif file_type == "xlsx":
         validate_xlsx_structure(content)
     elif file_type == "xls":
         validate_xls_structure(content)
 
-    df = _read_dataframe_from_bytes(content, file_type=file_type, encoding=encoding)
+    df = _read_dataframe_from_bytes(
+        content,
+        file_type=file_type,
+        encoding=encoding,
+        delimiter=csv_delim,
+    )
     total_rows, total_columns = int(df.shape[0]), int(df.shape[1])
     columns, preview_rows = _extract_columns_and_rows(df, preview_limit=preview_limit)
 
@@ -180,6 +203,8 @@ def validate_and_profile_bytes(
         total_columns=total_columns,
         columns=columns,
         preview_rows=preview_rows,
+        csv_delimiter=csv_delim,
+        csv_delimiter_label=csv_delim_label,
     )
 
 
@@ -187,6 +212,7 @@ def get_dataset_preview_from_disk(
     file_path: Path,
     file_type: str,
     limit: int = 20,
+    delimiter: Optional[str] = None,
 ) -> Tuple[List[ColumnSchema], List[Dict[str, Any]]]:
     """Read only the first `limit` rows from a stored dataset file using Pandas."""
     if not file_path.is_file():
@@ -195,11 +221,17 @@ def get_dataset_preview_from_disk(
     try:
         if file_type == "csv":
             with file_path.open("rb") as f:
-                raw_sample = f.read(65536)
-            _, encoding = decode_csv_text(raw_sample)
+                raw_sample = f.read(131072)
+            _, encoding, det = detect_csv_delimiter_from_bytes(
+                raw_sample,
+                explicit_delimiter=delimiter,
+            )
             df = pd.read_csv(
                 file_path,
                 encoding=encoding,
+                sep=det.delimiter,
+                quotechar='"',
+                doublequote=True,
                 nrows=limit,
                 on_bad_lines="error",
             )

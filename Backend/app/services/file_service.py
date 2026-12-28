@@ -2,7 +2,7 @@ import json
 import shutil
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from fastapi import HTTPException, status
 
@@ -101,6 +101,45 @@ def resolve_safe_file_path(stored_filename: str) -> Path:
 def resolve_safe_cleaned_path(stored_filename: str) -> Path:
     """Resolve a cleaned export filename strictly inside the cleaned directory."""
     return _resolve_in_dir(ensure_cleaned_directory(), stored_filename)
+
+
+def resolve_safe_cleaned_image_dir(dir_name: str) -> Path:
+    """Resolve a cleaned output directory strictly inside the cleaned directory."""
+    if not dir_name or not dir_name.replace("_", "").replace("-", "").isalnum():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid cleaned output directory reference.",
+        )
+    base_dir = ensure_cleaned_directory()
+    candidate = (base_dir / dir_name).resolve()
+    if candidate.parent != base_dir:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access outside cleaned directory is prohibited.",
+        )
+    return candidate
+
+
+def delete_cleaned_image_dir(dir_name: Optional[str]) -> None:
+    """Remove a persisted cleaned output directory safely if present."""
+    if not dir_name:
+        return
+    try:
+        target = resolve_safe_cleaned_image_dir(dir_name)
+        if target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+    except HTTPException:
+        pass
+
+
+def resolve_safe_cleaned_audio_dir(dir_name: str) -> Path:
+    """Resolve a cleaned audio output directory strictly inside the cleaned directory."""
+    return resolve_safe_cleaned_image_dir(dir_name)
+
+
+def delete_cleaned_audio_dir(dir_name: Optional[str]) -> None:
+    """Remove a persisted cleaned audio output directory safely if present."""
+    delete_cleaned_image_dir(dir_name)
 
 
 def resolve_safe_evaluation_path(stored_filename: str) -> Path:

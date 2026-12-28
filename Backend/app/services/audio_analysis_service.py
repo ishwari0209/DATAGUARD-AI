@@ -17,6 +17,7 @@ import zipfile
 from collections import defaultdict
 from datetime import datetime, timezone
 from fractions import Fraction
+import math as _math
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
@@ -25,7 +26,7 @@ import av
 import numpy as np
 import soundfile as sf
 from fastapi import HTTPException, status
-from scipy.signal import resample_poly
+from scipy.signal import butter, lfilter, resample_poly, sosfiltfilt, stft, istft
 from sqlalchemy import desc
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -35,6 +36,7 @@ from app.agents.audio.audio_supervisor import (
     run_audio_detection_pipeline,
     run_audio_multimodal_detection_pipeline,
 )
+from app.evaluation.efficiency_metrics import track_pipeline_resources
 from app.models.audio_dataset import (
     AudioAnalysisRun,
     AudioCleanedExport,
@@ -60,10 +62,12 @@ from app.services.audio_url_service import (
     validate_url_and_resolve,
 )
 from app.services.file_service import (
+    delete_cleaned_audio_dir,
     delete_cleaned_file,
     resolve_record_audio_disk_path,
     resolve_safe_audio_bundle_dir,
     resolve_safe_audio_member_path,
+    resolve_safe_cleaned_audio_dir,
     save_cleaned_file,
 )
 from app.utils.validators import DatasetValidationError, sanitize_display_filename
@@ -83,6 +87,7 @@ _SIGNAL_TRANSFORM_ACTIONS = {
     "trim_silence",
     "declip_normalize",
     "denoise_and_normalize",
+    "enhance_clarity",
     "resample_audio",
     "convert_channels",
     "convert_format",
@@ -308,18 +313,19 @@ def execute_audio_analysis_run(
 
     try:
         t0 = time.perf_counter()
-        if dataset_mode == "multimodal":
-            pipeline_res = run_audio_multimodal_detection_pipeline(
-                preprocessed=preprocessed,
-                config=config,
-                progress_callback=_on_progress,
-            )
-        else:
-            pipeline_res = run_audio_detection_pipeline(
-                preprocessed=preprocessed,
-                config=config,
-                progress_callback=_on_progress,
-            )
+        with track_pipeline_resources() as exec_telemetry:
+            if dataset_mode == "multimodal":
+                pipeline_res = run_audio_multimodal_detection_pipeline(
+                    preprocessed=preprocessed,
+                    config=config,
+                    progress_callback=_on_progress,
+                )
+            else:
+                pipeline_res = run_audio_detection_pipeline(
+                    preprocessed=preprocessed,
+                    config=config,
+                    progress_callback=_on_progress,
+                )
 
         issues_payload: List[Dict[str, Any]] = pipeline_res.get("issues", [])
         suggestions_payload: List[Dict[str, Any]] = pipeline_res.get("correction_suggestions", [])
@@ -345,6 +351,11 @@ def execute_audio_analysis_run(
             "exports": {},
         }
         summary_report["duration_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        summary_report["execution_metrics"] = {
+            "wall_clock_ms": exec_telemetry.get("wall_clock_ms"),
+            "heap_memory_mb": exec_telemetry.get("heap_memory_mb"),
+            "process_memory_mb": exec_telemetry.get("process_memory_mb"),
+        }
 
         with session_factory() as db:
             run = db.query(AudioAnalysisRun).filter(AudioAnalysisRun.id == run_id).first()
@@ -750,27 +761,74 @@ def _write_audio_output(dest_path: Path, pcm: np.ndarray, sr: int, target_fmt: s
             out_c.mux(pkt)
 
 
+def _measure_lufs(pcm: np.ndarray, sr: int) -> float:
+    """Measure integrated ITU-R BS.1770 K-weighted loudness in LUFS."""
+    if pcm.size == 0:
+        return -120.0
+    mono = np.mean(pcm.astype(np.float64), axis=1) if pcm.ndim == 2 and pcm.shape[1] > 1 else pcm.reshape(-1).astype(np.float64)
+    fs = max(4000.0, float(sr))
+    k1 = _math.tan(_math.pi * min(1681.974450955533, fs * 0.45) / fs)
+    vh = 10.0 ** (3.999843853973347 / 20.0)
+    vb = vh ** 0.4996667741545416
+    q1 = 0.7071752369554196
+    a0_1 = 1.0 + k1 / q1 + k1 * k1
+    b1 = np.array([(vh + vb * k1 / q1 + k1 * k1) / a0_1, 2.0 * (k1 * k1 - vh) / a0_1, (vh - vb * k1 / q1 + k1 * k1) / a0_1])
+    a1 = np.array([1.0, 2.0 * (k1 * k1 - 1.0) / a0_1, (1.0 - k1 / q1 + k1 * k1) / a0_1])
+
+    k2 = _math.tan(_math.pi * min(38.13547087602444, fs * 0.25) / fs)
+    q2 = 0.5003270373238773
+    a0_2 = 1.0 + k2 / q2 + k2 * k2
+    b2 = np.array([1.0 / a0_2, -2.0 / a0_2, 1.0 / a0_2])
+    a2 = np.array([1.0, 2.0 * (k2 * k2 - 1.0) / a0_2, (1.0 - k2 / q2 + k2 * k2) / a0_2])
+
+    kw = lfilter(b2, a2, lfilter(b1, a1, mono))
+    mean_sq = max(float(np.mean(kw ** 2)), 1e-12)
+    return round(max(-120.0, -0.691 + 10.0 * _math.log10(mean_sq)), 2)
+
+
+def _apply_safe_gain_with_ceiling(pcm: np.ndarray, desired_gain: float, ceiling_db: float = -1.0) -> np.ndarray:
+    """Apply gain while preventing clipping via peak ceiling & smooth soft-knee peak limiting."""
+    ceiling_amp = 10.0 ** (ceiling_db / 20.0)
+    scaled = pcm.astype(np.float64) * float(desired_gain)
+    peak = float(np.max(np.abs(scaled))) if scaled.size else 0.0
+    if peak > ceiling_amp and peak > 1e-9:
+        knee = 0.78 * ceiling_amp
+        over = np.maximum(0.0, np.abs(scaled) - knee)
+        headroom = ceiling_amp - knee
+        compressed = np.where(
+            np.abs(scaled) > knee,
+            np.sign(scaled) * (knee + headroom * np.tanh(over / max(headroom, 1e-6))),
+            scaled,
+        )
+        new_peak = float(np.max(np.abs(compressed)))
+        if new_peak > ceiling_amp:
+            compressed = compressed * (ceiling_amp / new_peak)
+        scaled = compressed
+    return np.clip(scaled, -ceiling_amp, ceiling_amp).astype(np.float32)
+
+
 def _apply_signal_and_format_transforms(
     src_path: Path,
     dest_path: Path,
     transforms: List[Dict[str, Any]],
     default_format: str,
-) -> Tuple[Path, str, List[Tuple[Dict[str, Any], str, str]]]:
+) -> Tuple[Path, str, List[Tuple[Dict[str, Any], str, str, str]]]:
     """Apply safe DSP/format transformations to a separate cleaned audio file copy."""
     pcm, sr = _load_pcm_float32(src_path)
     target_fmt = default_format.upper()
     out_path = dest_path
-    applied_notes: List[Tuple[Dict[str, Any], str, str]] = []
+    applied_notes: List[Tuple[Dict[str, Any], str, str, str]] = []
 
     # Sort so structural/DSP adjustments happen before format encoding
     order_rank = {
         "denoise_and_normalize": 0,
-        "trim_silence": 1,
-        "declip_normalize": 2,
-        "normalize_volume": 3,
-        "convert_channels": 4,
-        "resample_audio": 5,
-        "convert_format": 6,
+        "enhance_clarity": 1,
+        "trim_silence": 2,
+        "declip_normalize": 3,
+        "normalize_volume": 4,
+        "convert_channels": 5,
+        "resample_audio": 6,
+        "convert_format": 7,
     }
     sorted_t = sorted(transforms, key=lambda x: order_rank.get(x["recommended_action"], 9))
 
@@ -780,64 +838,128 @@ def _apply_signal_and_format_transforms(
         val_override = ts.get("edited_value") or ts.get("suggested_value")
 
         if act == "denoise_and_normalize":
-            # DC removal + gentle high-pass (alpha=0.97) + soft noise-gate + safe RMS normalization
+            # DC removal + Butterworth 80Hz high-pass + STFT spectral noise reduction + safe -20 LUFS normalization
             pcm = pcm - np.mean(pcm, axis=0, keepdims=True)
-            if len(pcm) > 1:
-                hp = np.empty_like(pcm)
-                hp[0] = pcm[0]
-                alpha = 0.97
+            if sr >= 600 and len(pcm) > 18:
+                sos_hp = butter(2, min(80.0, sr * 0.25), btype="high", fs=sr, output="sos")
                 for c in range(pcm.shape[1]):
-                    # Vectorized IIR approximation via difference + subtle smoothing
-                    diff = np.diff(pcm[:, c], prepend=pcm[0, c])
-                    hp[:, c] = alpha * diff + (1.0 - alpha) * pcm[:, c]
-                pcm = hp
-            gate_thresh = 10.0 ** (-40.0 / 20.0)
-            env = np.max(np.abs(pcm), axis=1, keepdims=True)
-            gain_mask = np.where(env < gate_thresh, 0.25, 1.0).astype(np.float32)
-            pcm = pcm * gain_mask
-            rms = float(np.sqrt(np.mean(pcm.astype(np.float64) ** 2)))
-            if rms > 1e-6:
-                target_rms = 10.0 ** (-20.0 / 20.0)
-                gain = min(target_rms / rms, (10.0 ** (-1.0 / 20.0)) / max(float(np.max(np.abs(pcm))), 1e-6))
-                pcm = pcm * float(gain)
-            applied_notes.append((ts, str(ts.get("original_value") or "noisy"), "denoised & normalized (-20 dBFS)"))
+                    pcm[:, c] = sosfiltfilt(sos_hp, pcm[:, c].astype(np.float64)).astype(np.float32)
+
+            if len(pcm) >= 128:
+                nperseg = min(512, max(64, len(pcm) // 4))
+                noverlap = nperseg // 2
+                cleaned_cols: List[np.ndarray] = []
+                for c in range(pcm.shape[1]):
+                    sig_c = pcm[:, c].astype(np.float64)
+                    _, _, Zxx = stft(sig_c, fs=sr, nperseg=nperseg, noverlap=noverlap)
+                    mag = np.abs(Zxx)
+                    # Estimate noise profile from 15th-percentile magnitude per frequency bin
+                    noise_floor = np.percentile(mag, 15, axis=1, keepdims=True)
+                    gain_mask = np.clip(1.0 - 1.55 * (noise_floor / (mag + 1e-9)), 0.10, 1.0)
+                    # Temporal smoothing across adjacent frames to suppress musical noise
+                    if gain_mask.shape[1] >= 3:
+                        padded = np.pad(gain_mask, ((0, 0), (1, 1)), mode="edge")
+                        gain_mask = 0.25 * padded[:, :-2] + 0.50 * padded[:, 1:-1] + 0.25 * padded[:, 2:]
+                    _, rec_c = istft(Zxx * gain_mask, fs=sr, nperseg=nperseg, noverlap=noverlap)
+                    if len(rec_c) >= len(sig_c):
+                        cleaned_cols.append(rec_c[: len(sig_c)].astype(np.float32))
+                    else:
+                        padded_rec = np.zeros(len(sig_c), dtype=np.float32)
+                        padded_rec[: len(rec_c)] = rec_c.astype(np.float32)
+                        cleaned_cols.append(padded_rec)
+                pcm = np.column_stack(cleaned_cols).astype(np.float32)
+
+            cur_lufs = _measure_lufs(pcm, sr)
+            if cur_lufs > -110.0:
+                gain = 10.0 ** ((-20.0 - cur_lufs) / 20.0)
+                pcm = _apply_safe_gain_with_ceiling(pcm, gain, ceiling_db=-1.0)
+            method_label = "Spectral Noise Reduction & Loudness Normalization (-20.0 LUFS)"
+            applied_notes.append((ts, str(ts.get("original_value") or "noisy"), "denoised (-20.0 LUFS)", method_label))
+
+        elif act == "enhance_clarity":
+            # Conservative enhancement: 180Hz high-pass mud/rumble cleanup + gentle presence shelf above 1.1kHz
+            pcm = pcm - np.mean(pcm, axis=0, keepdims=True)
+            if sr >= 1000 and len(pcm) > 18:
+                sos_hp = butter(2, min(180.0, sr * 0.25), btype="high", fs=sr, output="sos")
+                for c in range(pcm.shape[1]):
+                    pcm[:, c] = sosfiltfilt(sos_hp, pcm[:, c].astype(np.float64)).astype(np.float32)
+            if sr >= 4000 and len(pcm) > 18:
+                shelf_fc = min(1100.0, sr * 0.35)
+                sos_pres = butter(1, shelf_fc, btype="high", fs=sr, output="sos")
+                # Conservative +6 dB upper presence boost without sharp artifacts
+                for c in range(pcm.shape[1]):
+                    ch_f = pcm[:, c].astype(np.float64)
+                    pres = sosfiltfilt(sos_pres, ch_f)
+                    pcm[:, c] = (ch_f + 1.0 * pres).astype(np.float32)
+            cur_lufs = _measure_lufs(pcm, sr)
+            if cur_lufs > -110.0:
+                gain = 10.0 ** ((-20.0 - cur_lufs) / 20.0)
+                pcm = _apply_safe_gain_with_ceiling(pcm, gain, ceiling_db=-1.0)
+            method_label = "Conservative High-Pass & Presence EQ Enhancement"
+            applied_notes.append((ts, str(ts.get("original_value") or "low_clarity"), "clarity enhanced (-20.0 LUFS)", method_label))
 
         elif act == "trim_silence":
             thresh = 10.0 ** (-45.0 / 20.0)
-            pad = max(16, int(0.05 * sr))
-            active = np.where(np.max(np.abs(pcm), axis=1) >= thresh)[0]
+            pad = max(16, int(0.06 * sr))
+            abs_env = np.max(np.abs(pcm), axis=1)
+            active = np.where(abs_env >= thresh)[0]
             if len(active) > 0:
                 lo = max(0, int(active[0]) - pad)
                 hi = min(len(pcm), int(active[-1]) + pad + 1)
-                if hi > lo:
-                    pcm = pcm[lo:hi]
-            applied_notes.append((ts, str(ts.get("original_value") or "silence"), f"trimmed to {len(pcm)/sr:.2f}s"))
+                trimmed = pcm[lo:hi]
+                # Optionally collapse long internal silent gaps (>0.65s) down to smooth 0.20s pause
+                max_pause = int(0.65 * sr)
+                keep_pause = int(0.20 * sr)
+                if len(trimmed) > max_pause * 2:
+                    frame_len = max(64, int(0.025 * sr))
+                    keep_chunks: List[np.ndarray] = []
+                    silent_run = 0
+                    for pos in range(0, len(trimmed), frame_len):
+                        blk = trimmed[pos : pos + frame_len]
+                        if float(np.sqrt(np.mean(blk.astype(np.float64) ** 2))) < thresh:
+                            silent_run += len(blk)
+                            if silent_run <= keep_pause:
+                                keep_chunks.append(blk)
+                        else:
+                            silent_run = 0
+                            keep_chunks.append(blk)
+                    if keep_chunks:
+                        trimmed = np.vstack(keep_chunks)
+                if len(trimmed) > 0:
+                    pcm = trimmed
+            method_label = "Silence Trimming (-45 dBFS gate with 60ms fade padding)"
+            applied_notes.append((ts, str(ts.get("original_value") or "silence"), f"trimmed to {len(pcm)/sr:.2f}s", method_label))
 
         elif act == "declip_normalize":
-            # Soft peak recovery + headroom attenuation to -1.5 dBFS
             peak = max(float(np.max(np.abs(pcm))), 1e-6)
             pcm = np.tanh(pcm * 0.9) / float(np.tanh(0.9))
             new_peak = max(float(np.max(np.abs(pcm))), 1e-6)
             ceil_amp = 10.0 ** (-1.5 / 20.0)
             pcm = pcm * (ceil_amp / new_peak)
-            applied_notes.append((ts, f"peak={peak:.3f}", "declipped & normalized (-1.5 dBFS ceiling)"))
+            method_label = "Manual Headroom Attenuation (-1.5 dBFS ceiling; lost peaks not recoverable)"
+            applied_notes.append((ts, f"peak={peak:.3f}", "headroom attenuated (-1.5 dBFS)", method_label))
 
         elif act == "normalize_volume":
-            target_db = -20.0
+            target_lufs = -20.0
             if val_override:
                 try:
-                    target_db = float(str(val_override).lower().replace("dbfs", "").replace("db", "").strip())
-                    target_db = max(-35.0, min(-3.0, target_db))
+                    cleaned_str = str(val_override).lower().replace("lufs", "").replace("dbfs", "").replace("db", "").strip()
+                    target_lufs = float(cleaned_str)
+                    target_lufs = max(-35.0, min(-3.0, target_lufs))
                 except ValueError:
                     pass
-            rms = float(np.sqrt(np.mean(pcm.astype(np.float64) ** 2)))
-            if rms > 1e-7:
-                target_rms = 10.0 ** (target_db / 20.0)
-                peak = max(float(np.max(np.abs(pcm))), 1e-6)
-                max_safe_gain = (10.0 ** (-1.0 / 20.0)) / peak
-                gain = min(target_rms / rms, max_safe_gain)
-                pcm = pcm * float(gain)
-            applied_notes.append((ts, str(ts.get("original_value") or "raw"), f"normalized to {target_db:.1f} dBFS"))
+            cur_lufs = _measure_lufs(pcm, sr)
+            if cur_lufs > -110.0:
+                gain = 10.0 ** ((target_lufs - cur_lufs) / 20.0)
+                pcm = _apply_safe_gain_with_ceiling(pcm, gain, ceiling_db=-1.0)
+                method_label = (
+                    f"Safe Loudness Attenuation ({target_lufs:.1f} LUFS, no clipping)"
+                    if gain < 1.0
+                    else f"Loudness Normalization ({target_lufs:.1f} LUFS)"
+                )
+            else:
+                method_label = f"Loudness Normalization ({target_lufs:.1f} LUFS)"
+            applied_notes.append((ts, str(ts.get("original_value") or "raw"), f"normalized to {target_lufs:.1f} LUFS", method_label))
 
         elif act == "convert_channels":
             target_ch = 1
@@ -854,7 +976,7 @@ def _apply_signal_and_format_transforms(
                     pcm = np.mean(pcm, axis=1, keepdims=True).astype(np.float32)
                 elif target_ch == 2 and cur_ch == 1:
                     pcm = np.repeat(pcm, 2, axis=1).astype(np.float32)
-            applied_notes.append((ts, f"{cur_ch}ch", f"{pcm.shape[1]}ch"))
+            applied_notes.append((ts, f"{cur_ch}ch", f"{pcm.shape[1]}ch", f"Channel Conversion ({pcm.shape[1]}ch)"))
 
         elif act == "resample_audio":
             target_sr = int(ref.get("target_sample_rate") or 16000)
@@ -868,14 +990,14 @@ def _apply_signal_and_format_transforms(
                 pcm = resample_poly(pcm, frac.numerator, frac.denominator, axis=0).astype(np.float32)
                 old_sr = sr
                 sr = target_sr
-                applied_notes.append((ts, f"{old_sr} Hz", f"{sr} Hz"))
+                applied_notes.append((ts, f"{old_sr} Hz", f"{sr} Hz", f"Audio Resampling ({sr} Hz)"))
 
         elif act == "convert_format":
             target_fmt = str(val_override or ref.get("target_format") or "WAV").upper()
             ext_new = "aiff" if target_fmt == "AIFF" else target_fmt.lower()
             out_path = out_path.with_suffix(f".{ext_new}")
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            applied_notes.append((ts, str(ts.get("original_value") or default_format), target_fmt))
+            applied_notes.append((ts, str(ts.get("original_value") or default_format), target_fmt, f"Format Conversion ({target_fmt})"))
 
     _write_audio_output(out_path, pcm, sr, target_fmt)
     return out_path, target_fmt, applied_notes
@@ -917,6 +1039,29 @@ def _extract_keep_both_pairs(active_snaps: List[Dict[str, Any]]) -> Set[Tuple[st
     return kept
 
 
+def _audio_metrics_snapshot(rec: Any, meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Extract normalized before/after signal quality metrics for UI & evidence reporting."""
+    qm = dict((meta or {}).get("quality_metrics") or getattr(rec, "quality_metrics", None) or {})
+    rms_db = (meta or {}).get("rms_volume_db", getattr(rec, "rms_volume_db", qm.get("rms_volume_db")))
+    nf_db = (meta or {}).get("noise_floor_db", getattr(rec, "noise_floor_db", qm.get("noise_floor_db")))
+    snr_db = qm.get("estimated_snr_db")
+    if snr_db is None and rms_db is not None and nf_db is not None:
+        snr_db = round(float(rms_db) - float(nf_db), 2)
+    return {
+        "duration_seconds": (meta or {}).get("duration_seconds", getattr(rec, "duration_seconds", qm.get("duration_seconds"))),
+        "sample_rate": (meta or {}).get("sample_rate", getattr(rec, "sample_rate", qm.get("sample_rate"))),
+        "channels": (meta or {}).get("channels", getattr(rec, "channels", qm.get("channels"))),
+        "loudness_lufs": qm.get("loudness_lufs", rms_db),
+        "rms_volume_db": rms_db,
+        "noise_floor_db": nf_db,
+        "estimated_snr_db": snr_db,
+        "clarity_score": qm.get("clarity_score"),
+        "silence_pct": (meta or {}).get("silence_pct", getattr(rec, "silence_pct", qm.get("silence_pct"))),
+        "clipping_pct": (meta or {}).get("clipping_pct", getattr(rec, "clipping_pct", qm.get("clipping_pct"))),
+        "peak_amplitude": (meta or {}).get("peak_amplitude", getattr(rec, "peak_amplitude", qm.get("peak_amplitude"))),
+    }
+
+
 def _materialize_and_evaluate_cleaned_audio_zip(
     dataset: AudioDataset,
     db_records: List[AudioRecord],
@@ -924,8 +1069,10 @@ def _materialize_and_evaluate_cleaned_audio_zip(
     run_config: Dict[str, Any],
     dataset_version: str,
     export_filename: str,
-) -> Tuple[bytes, int, int, int, int, int, List[Dict[str, Any]], Dict[str, Any]]:
-    """Build separate cleaned audio ZIP without modifying originals, then re-run detection & DQS."""
+    run_id: Optional[int] = None,
+    cleaned_dir_name: Optional[str] = None,
+) -> Tuple[bytes, int, int, int, int, int, List[Dict[str, Any]], Dict[str, Any], Dict[int, Dict[str, Any]]]:
+    """Build separate cleaned audio directory + ZIP without modifying originals, then re-run detection & DQS."""
     bundle_dir = resolve_safe_audio_bundle_dir(dataset.stored_bundle_id)
     rep_dir = bundle_dir / "replacements"
 
@@ -1042,6 +1189,9 @@ def _materialize_and_evaluate_cleaned_audio_zip(
     transformed_count = 0
     kept_records: List[PreprocessedAudioRecord] = []
     cleaned_metadata_rows: List[Dict[str, Any]] = []
+    processing_results_by_sugg: Dict[int, Dict[str, Any]] = {}
+    processing_failures: List[Dict[str, Any]] = []
+    manifest_records: List[Dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory(prefix="dg_aud_clean_") as tmp_root:
         tmp_dir = Path(tmp_root)
@@ -1172,35 +1322,59 @@ def _materialize_and_evaluate_cleaned_audio_zip(
                     src_aud_path = cand
 
             dest_aud_path: Optional[Path] = None
+            orig_metrics = _audio_metrics_snapshot(rec)
+            step_records: List[Dict[str, Any]] = []
+            aud_transforms = transforms_by_row.get(rec.row_number, [])
             if src_aud_path is not None:
                 dest_aud_path = resolve_safe_audio_member_path(cleaned_audio_dir, new_rel_path)
                 dest_aud_path.parent.mkdir(parents=True, exist_ok=True)
-                aud_transforms = transforms_by_row.get(rec.row_number, [])
                 if aud_transforms and rec.is_readable and not rec.is_corrupted:
-                    default_fmt = rec.detected_format or (src_aud_path.suffix.lstrip(".").upper() or "WAV")
-                    out_written_path, _, t_notes = _apply_signal_and_format_transforms(
-                        src_aud_path, dest_aud_path, aud_transforms, default_fmt
-                    )
-                    transformed_count += 1
-                    if out_written_path != dest_aud_path:
-                        dest_aud_path = out_written_path
-                        new_rel_path = out_written_path.relative_to(cleaned_audio_dir).as_posix()
-                        new_filename = out_written_path.name
-                        if dataset.selected_audio_column:
-                            row_meta[dataset.selected_audio_column] = new_rel_path
-                    for ts_item, before_v, after_v in t_notes:
-                        changes_summary.append(
-                            {
-                                "suggestion_id": ts_item["id"],
-                                "record_id": rec.record_id,
-                                "row_number": rec.row_number,
-                                "action": ts_item["recommended_action"],
-                                "before": before_v,
-                                "after": after_v,
-                            }
+                    try:
+                        default_fmt = rec.detected_format or (src_aud_path.suffix.lstrip(".").upper() or "WAV")
+                        out_written_path, _, t_notes = _apply_signal_and_format_transforms(
+                            src_aud_path, dest_aud_path, aud_transforms, default_fmt
                         )
+                        transformed_count += 1
+                        if out_written_path != dest_aud_path:
+                            dest_aud_path = out_written_path
+                            new_rel_path = out_written_path.relative_to(cleaned_audio_dir).as_posix()
+                            new_filename = out_written_path.name
+                            if dataset.selected_audio_column:
+                                row_meta[dataset.selected_audio_column] = new_rel_path
+                        for ts_item, before_v, after_v, method_label in t_notes:
+                            step_records.append(
+                                {
+                                    "suggestion": ts_item,
+                                    "action": ts_item["recommended_action"],
+                                    "correction_method": method_label,
+                                    "before": before_v,
+                                    "after": after_v,
+                                }
+                            )
+                    except Exception as exc:
+                        for ts_item in aud_transforms:
+                            processing_failures.append(
+                                {
+                                    "suggestion_id": ts_item["id"],
+                                    "record_id": rec.record_id,
+                                    "audio_path": rec.relative_path or rec.filename,
+                                    "action": ts_item["recommended_action"],
+                                    "error": f"Failed to process audio '{rec.relative_path or rec.filename}': {exc}",
+                                }
+                            )
                 else:
                     shutil.copy2(src_aud_path, dest_aud_path)
+            elif aud_transforms:
+                for ts_item in aud_transforms:
+                    processing_failures.append(
+                        {
+                            "suggestion_id": ts_item["id"],
+                            "record_id": rec.record_id,
+                            "audio_path": rec.relative_path or rec.filename,
+                            "action": ts_item["recommended_action"],
+                            "error": f"Source audio file for '{rec.relative_path or rec.filename}' is missing or unreadable on disk.",
+                        }
+                    )
 
             if dest_aud_path is not None and dest_aud_path.is_file():
                 decl_ext = (
@@ -1209,6 +1383,59 @@ def _materialize_and_evaluate_cleaned_audio_zip(
                     else dest_aud_path.suffix.lstrip(".").lower()
                 )
                 meta = inspect_single_audio_file(dest_aud_path, declared_extension=decl_ext or "")
+                after_metrics = _audio_metrics_snapshot(rec, meta)
+                orig_audio_url = f"/api/audio-datasets/{dataset.id}/records/{rec.record_id}/audio"
+                cleaned_audio_url = (
+                    f"/api/audio-analysis/{run_id}/cleaned/records/{rec.record_id}/audio"
+                    if run_id is not None
+                    else None
+                )
+                if rep_sugg is not None:
+                    processing_results_by_sugg[rep_sugg["id"]] = {
+                        "processing_status": "applied",
+                        "processing_error": None,
+                        "correction_method": "Replacement audio upload",
+                        "before_metrics": orig_metrics,
+                        "after_metrics": after_metrics,
+                        "original_audio_path": rec.relative_path or rec.filename,
+                        "cleaned_audio_path": new_rel_path,
+                        "original_audio_url": orig_audio_url,
+                        "cleaned_audio_url": cleaned_audio_url,
+                    }
+                for sr_item in step_records:
+                    ts_item = sr_item["suggestion"]
+                    proc_info = {
+                        "processing_status": "applied",
+                        "processing_error": None,
+                        "correction_method": sr_item["correction_method"],
+                        "before_metrics": orig_metrics,
+                        "after_metrics": after_metrics,
+                        "original_audio_path": rec.relative_path or rec.filename,
+                        "cleaned_audio_path": new_rel_path,
+                        "original_audio_url": orig_audio_url,
+                        "cleaned_audio_url": cleaned_audio_url,
+                    }
+                    processing_results_by_sugg[ts_item["id"]] = proc_info
+                    changes_summary.append(
+                        {
+                            "suggestion_id": ts_item["id"],
+                            "record_id": rec.record_id,
+                            "row_number": rec.row_number,
+                            "action": sr_item["action"],
+                            "correction_method": sr_item["correction_method"],
+                            "before": sr_item["before"],
+                            "after": sr_item["after"],
+                            "processing_status": "applied",
+                        }
+                    )
+                manifest_records.append(
+                    {
+                        "record_id": rec.record_id,
+                        "row_number": rec.row_number,
+                        "relative_path": new_rel_path,
+                        "filename": new_filename,
+                    }
+                )
                 # Synchronize duration metadata column if it was flagged or transformed
                 if transforms_by_row.get(rec.row_number) and meta.get("duration_seconds") is not None:
                     for dur_key in ("duration", "duration_seconds", "duration_sec"):
@@ -1312,11 +1539,31 @@ def _materialize_and_evaluate_cleaned_audio_zip(
                     "replaced_count": replaced_count,
                     "transformed_count": transformed_count,
                     "changes_count": len(changes_summary),
+                    "records": manifest_records,
                 },
                 indent=2,
             ),
             encoding="utf-8",
         )
+
+        if processing_failures:
+            return (
+                b"",
+                len(kept_records),
+                0,
+                removed_count,
+                replaced_count,
+                transformed_count,
+                changes_summary,
+                {"processing_failures": processing_failures},
+                processing_results_by_sugg,
+            )
+
+        if cleaned_dir_name:
+            persistent_dir = resolve_safe_cleaned_audio_dir(cleaned_dir_name)
+            if persistent_dir.exists():
+                shutil.rmtree(persistent_dir, ignore_errors=True)
+            shutil.copytree(cleaned_audio_dir, persistent_dir)
 
         eval_ds = PreprocessedAudioDataset(
             dataset_mode=dataset.dataset_mode,
@@ -1373,6 +1620,8 @@ def _materialize_and_evaluate_cleaned_audio_zip(
                     zf.write(file_path, arcname=rel)
 
         total_audio_after = sum(1 for r in kept_records if r.audio_exists)
+        if cleaned_dir_name:
+            after_eval["cleaned_dir_name"] = cleaned_dir_name
         return (
             zip_buf.getvalue(),
             len(kept_records),
@@ -1382,6 +1631,7 @@ def _materialize_and_evaluate_cleaned_audio_zip(
             transformed_count,
             changes_summary,
             after_eval,
+            processing_results_by_sugg,
         )
 
 
@@ -1390,7 +1640,7 @@ def apply_approved_audio_corrections(
     current_user: User,
     db: Session,
 ) -> Tuple[AudioCleanedExport, List[AudioCorrectionSuggestion], Dict[str, Any]]:
-    """Apply ONLY approved Audio/Multimodal corrections onto a separate cleaned ZIP export."""
+    """Apply ONLY approved Audio/Multimodal corrections onto a separate cleaned directory + ZIP export."""
     session_factory = make_audio_session_factory(db)
     user_id = current_user.id
 
@@ -1448,6 +1698,7 @@ def apply_approved_audio_corrections(
     version_num = existing_export_count + 1
     stem = Path(dataset_snapshot.filename).stem
     clean_display_name = f"cleaned_audio_v{version_num}_{stem}.zip"[:255]
+    cleaned_dir_name = f"aud_run_{run_id}_v{version_num}"
 
     (
         zip_bytes,
@@ -1458,6 +1709,7 @@ def apply_approved_audio_corrections(
         transformed_count,
         changes_summary,
         after_eval,
+        processing_results_by_sugg,
     ) = _materialize_and_evaluate_cleaned_audio_zip(
         dataset=dataset_snapshot,
         db_records=db_records,
@@ -1465,7 +1717,49 @@ def apply_approved_audio_corrections(
         run_config=run_config,
         dataset_version=f"v{version_num}",
         export_filename=clean_display_name,
+        run_id=run_id,
+        cleaned_dir_name=cleaned_dir_name,
     )
+
+    if isinstance(after_eval, dict) and after_eval.get("processing_failures"):
+        failures = after_eval["processing_failures"]
+        fail_db = session_factory()
+        try:
+            for fail in failures:
+                fsugg = (
+                    fail_db.query(AudioCorrectionSuggestion)
+                    .filter(
+                        AudioCorrectionSuggestion.id == fail["suggestion_id"],
+                        AudioCorrectionSuggestion.audio_analysis_run_id == run_id,
+                    )
+                    .first()
+                )
+                if fsugg is not None:
+                    ev = dict(fsugg.evidence or {})
+                    ev["processing_result"] = {
+                        "processing_status": "failed",
+                        "processing_error": fail["error"],
+                    }
+                    fsugg.evidence = ev
+                    fail_db.add(
+                        AudioCorrectionDecision(
+                            suggestion_id=fsugg.id,
+                            audio_analysis_run_id=run_id,
+                            user_id=user_id,
+                            decision="processing_failed",
+                            before_value=fsugg.original_value or fsugg.audio_path,
+                            after_value="failed",
+                            notes=fail["error"],
+                        )
+                    )
+            fail_db.commit()
+        finally:
+            fail_db.close()
+        err_msg = "; ".join(f["error"] for f in failures[:3])
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Audio enhancement processing failed (statuses kept non-applied): {err_msg}",
+        )
 
     stored_cleaned_name, _ = save_cleaned_file(zip_bytes, "zip")
 
@@ -1515,6 +1809,11 @@ def apply_approved_audio_corrections(
         for sugg in fresh_approved:
             sugg.status = "applied"
             sugg.applied_at = now
+            proc_res = processing_results_by_sugg.get(sugg.id)
+            if proc_res is not None:
+                ev = dict(sugg.evidence or {})
+                ev["processing_result"] = proc_res
+                sugg.evidence = ev
             write_db.add(
                 AudioCorrectionDecision(
                     suggestion_id=sugg.id,
@@ -1650,10 +1949,14 @@ def undo_audio_corrections(
     db.rollback()
 
     new_stored_cleaned: Optional[str] = None
-    rebuilt_tuple: Optional[Tuple[bytes, int, int, int, int, int, List[Dict[str, Any]], Dict[str, Any]]] = None
+    rebuilt_dir_name: Optional[str] = None
+    rebuilt_tuple: Optional[
+        Tuple[bytes, int, int, int, int, int, List[Dict[str, Any]], Dict[str, Any], Dict[int, Dict[str, Any]]]
+    ] = None
     rebuilt_name: Optional[str] = None
     if remaining_snaps:
         rebuilt_name = f"cleaned_audio_v{existing_export_count + 1}_{Path(dataset_snap.filename).stem}.zip"[:255]
+        rebuilt_dir_name = f"aud_run_{run_id}_v{existing_export_count + 1}"
         rebuilt_tuple = _materialize_and_evaluate_cleaned_audio_zip(
             dataset=dataset_snap,
             db_records=db_records,
@@ -1661,6 +1964,8 @@ def undo_audio_corrections(
             run_config=run_config,
             dataset_version=f"v{existing_export_count + 1}",
             export_filename=rebuilt_name,
+            run_id=run_id,
+            cleaned_dir_name=rebuilt_dir_name,
         )
         new_stored_cleaned, _ = save_cleaned_file(rebuilt_tuple[0], "zip")
 
@@ -1683,6 +1988,9 @@ def undo_audio_corrections(
         for s in reverted_rows:
             s.status = target_status
             s.applied_at = None
+            ev = dict(s.evidence or {})
+            ev.pop("processing_result", None)
+            s.evidence = ev
             write_db.add(
                 AudioCorrectionDecision(
                     suggestion_id=s.id,
@@ -1712,7 +2020,7 @@ def undo_audio_corrections(
         exports_eval_map = dict(quality_eval.get("exports") or {})
 
         if remaining_snaps and new_stored_cleaned and rebuilt_tuple is not None:
-            zip_bytes, tot_rec, tot_aud, rem_c, rep_c, _trn_c, chg_sum, rebuilt_after = rebuilt_tuple
+            zip_bytes, tot_rec, tot_aud, rem_c, rep_c, _trn_c, chg_sum, rebuilt_after, _rebuilt_proc = rebuilt_tuple
             new_export_obj = AudioCleanedExport(
                 audio_analysis_run_id=run_id,
                 audio_dataset_id=dataset_snap.id,
@@ -1780,6 +2088,8 @@ def undo_audio_corrections(
         write_db.rollback()
         if new_stored_cleaned:
             delete_cleaned_file(new_stored_cleaned)
+        if rebuilt_dir_name:
+            delete_cleaned_audio_dir(rebuilt_dir_name)
         raise
     finally:
         write_db.close()

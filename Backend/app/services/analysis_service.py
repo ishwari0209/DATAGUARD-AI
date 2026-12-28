@@ -32,6 +32,7 @@ from app.agents.rule_suggestion_engine import (
     profile_dataset_columns,
 )
 from app.agents.supervisor_agent import run_analysis_workflow
+from app.evaluation.efficiency_metrics import track_pipeline_resources
 from app.models.analysis import (
     AgentFinding,
     AnalysisRun,
@@ -49,8 +50,12 @@ from app.services.file_service import (
     resolve_safe_file_path,
     save_cleaned_file,
 )
-from app.services.validation_service import validate_cleaned_dataset
-from app.utils.validators import DatasetValidationError, decode_csv_text
+from app.services.validation_service import (
+    _col_validation_context_hash,
+    _normalize_scalar_token,
+    validate_cleaned_dataset,
+)
+from app.utils.validators import DatasetValidationError, decode_csv_text, detect_csv_delimiter_from_bytes
 
 
 @dataclass
@@ -172,7 +177,11 @@ def _make_session_factory(db: Session) -> Callable[[], Session]:
     return sessionmaker(autocommit=False, autoflush=False, bind=bind)
 
 
-def read_full_dataset_from_disk(file_path: Path, file_type: str) -> pd.DataFrame:
+def read_full_dataset_from_disk(
+    file_path: Path,
+    file_type: str,
+    delimiter: Optional[str] = None,
+) -> pd.DataFrame:
     """Read the full immutable uploaded or cleaned CSV/XLSX file into a Pandas DataFrame."""
     if not file_path.is_file():
         raise DatasetValidationError(
@@ -181,9 +190,19 @@ def read_full_dataset_from_disk(file_path: Path, file_type: str) -> pd.DataFrame
 
     if file_type == "csv":
         with file_path.open("rb") as f:
-            raw_sample = f.read(65536)
-        _, encoding = decode_csv_text(raw_sample)
-        df = pd.read_csv(file_path, encoding=encoding, on_bad_lines="error")
+            raw_sample = f.read(131072)
+        _, encoding, det = detect_csv_delimiter_from_bytes(
+            raw_sample,
+            explicit_delimiter=delimiter,
+        )
+        df = pd.read_csv(
+            file_path,
+            encoding=encoding,
+            sep=det.delimiter,
+            quotechar='"',
+            doublequote=True,
+            on_bad_lines="error",
+        )
     elif file_type in {"xlsx", "xls"}:
         engine = "xlrd" if file_type == "xls" else "openpyxl"
         df = pd.read_excel(file_path, engine=engine)
@@ -299,23 +318,24 @@ def execute_analysis_run(
             except Exception:
                 pass
 
-        result = run_analysis_workflow(
-            df=df,
-            run_id=run_id,
-            dataset_id=dataset_id,
-            filename=target_filename,
-            file_type=dataset_file_type,
-            duplicate_columns=duplicate_columns,
-            composite_key_columns=composite_key_columns,
-            similarity_threshold=similarity_threshold,
-            anomaly_thresholds=anomaly_thresholds,
-            validation_rules=effective_validation_rules,
-            dataset_version=dataset_version,
-            run_mode=run_mode,
-            corrected_cells_history=corrected_cells_history,
-            parent_anomaly_keys=parent_anomaly_keys,
-            progress_callback=progress_callback,
-        )
+        with track_pipeline_resources() as exec_telemetry:
+            result = run_analysis_workflow(
+                df=df,
+                run_id=run_id,
+                dataset_id=dataset_id,
+                filename=target_filename,
+                file_type=dataset_file_type,
+                duplicate_columns=duplicate_columns,
+                composite_key_columns=composite_key_columns,
+                similarity_threshold=similarity_threshold,
+                anomaly_thresholds=anomaly_thresholds,
+                validation_rules=effective_validation_rules,
+                dataset_version=dataset_version,
+                run_mode=run_mode,
+                corrected_cells_history=corrected_cells_history,
+                parent_anomaly_keys=parent_anomaly_keys,
+                progress_callback=progress_callback,
+            )
 
         # Phase 3: Short-lived session to persist findings, scores, and suggestions
         with session_factory() as db:
@@ -323,7 +343,67 @@ def execute_analysis_run(
             if run is None:
                 return
 
+            # Build strict (row_number, column_name) index of prior verified/dismissed anomaly resolutions,
+            # checking both underlying cell value stability and validation rule context stability.
+            invalid_cell_keys = {
+                (f.get("row_number"), str(f.get("column_name") or ""))
+                for f in (result.get("findings") or [])
+                if f.get("agent_name") == "invalid_value"
+                and f.get("row_number") is not None
+                and f.get("column_name") is not None
+            }
+            # Also collect row numbers from invalid_overview/findings details
+            for f in (result.get("findings") or []):
+                if f.get("agent_name") == "invalid_value" and f.get("column_name"):
+                    for rn in ((f.get("details") or {}).get("row_numbers") or []):
+                        if rn is not None:
+                            invalid_cell_keys.add((int(rn), str(f.get("column_name"))))
+
+            prior_anom_resolutions: Dict[tuple, Dict[str, Any]] = {}
+            for entry in corrected_cells_history:
+                act = entry.get("action_type")
+                if act not in ("anomaly_verified", "anomaly_dismissed"):
+                    continue
+                row_k = entry.get("row_number")
+                col_k = str(entry.get("column") or "")
+                if row_k is None or not col_k:
+                    continue
+                r_int = int(row_k)
+                if not (1 <= r_int <= len(df)) or col_k not in df.columns:
+                    continue
+                # Ensure underlying cell value has not changed since review decision
+                if _normalize_scalar_token(df.iloc[r_int - 1][col_k]) != _normalize_scalar_token(entry.get("original")):
+                    continue
+                # Ensure no active invalid-value rule violation supersedes anomaly resolution
+                if (r_int, col_k) in invalid_cell_keys:
+                    continue
+                # Ensure validation context (column rules + business rules) has not changed since review
+                prior_hash = entry.get("rule_context_hash")
+                cur_hash = _col_validation_context_hash(effective_validation_rules, col_k)
+                if prior_hash and prior_hash != cur_hash:
+                    continue
+                res_status = "verified" if act == "anomaly_verified" else "dismissed"
+                prior_anom_resolutions[(r_int, col_k)] = {
+                    "status": res_status,
+                    "review_status": "verified_legitimate" if res_status == "verified" else "dismissed",
+                    "original": entry.get("original"),
+                    "finding_id": entry.get("finding_id"),
+                    "suggestion_id": entry.get("suggestion_id"),
+                    "rule_context_hash": cur_hash,
+                }
+
+            preserved_anom_keys = set()
+            verified_legitimate_items: List[Dict[str, Any]] = []
+            dismissed_alerts_items: List[Dict[str, Any]] = []
+            unresolved_findings_count = 0
+
             for item in result.get("findings", []):
+                if item.get("agent_name") == "anomaly" and item.get("row_number") is not None and item.get("column_name"):
+                    f_key = (int(item["row_number"]), str(item["column_name"]))
+                    if f_key in prior_anom_resolutions:
+                        # Exclude previously verified legitimate & dismissed alerts from unresolved findings
+                        continue
+                unresolved_findings_count += 1
                 db.add(
                     AgentFinding(
                         analysis_run_id=run.id,
@@ -358,21 +438,6 @@ def execute_analysis_run(
                     )
                 )
 
-            prior_anom_resolutions_by_row: Dict[tuple, str] = {}
-            prior_anom_resolutions_by_val: Dict[tuple, str] = {}
-            for entry in corrected_cells_history:
-                act = entry.get("action_type")
-                if act in ("anomaly_verified", "anomaly_dismissed"):
-                    res_status = "verified" if act == "anomaly_verified" else "dismissed"
-                    col_k = str(entry.get("column") or "")
-                    orig_k = str(entry.get("original") or "")
-                    row_k = entry.get("row_number")
-                    if row_k is not None:
-                        prior_anom_resolutions_by_row[(int(row_k), col_k, orig_k)] = res_status
-                    prior_anom_resolutions_by_val[(col_k, orig_k)] = res_status
-
-            preserved_anom_keys = set()
-
             for sugg in result.get("correction_suggestions", []):
                 s_status = "pending"
                 s_action_type = sugg["action_type"]
@@ -383,14 +448,15 @@ def execute_analysis_run(
 
                 if sugg["issue_category"] == "statistical_anomaly":
                     col_k = str(sugg.get("target_column") or "")
-                    orig_k = str(sugg.get("original_value") or "")
                     row_k = sugg.get("row_number")
-                    matched_res = (
-                        prior_anom_resolutions_by_row.get((int(row_k), col_k, orig_k))
+                    prior_rec = (
+                        prior_anom_resolutions.get((int(row_k), col_k))
                         if row_k is not None
                         else None
-                    ) or prior_anom_resolutions_by_val.get((col_k, orig_k))
-                    if matched_res in ("verified", "dismissed"):
+                    )
+                    if prior_rec:
+                        matched_res = prior_rec["status"]
+                        rev_status = prior_rec["review_status"]
                         s_status = matched_res
                         s_action_type = "manual_review"
                         s_proposed = (
@@ -404,13 +470,35 @@ def execute_analysis_run(
                             else "Previously dismissed alert (retained status)"
                         )
                         s_evidence["requires_manual_review"] = False
+                        s_evidence["review_status"] = rev_status
+                        s_evidence["verification_metadata"] = {
+                            "dataset_id": dataset_id,
+                            "analysis_run_id": run.id,
+                            "finding_id": prior_rec.get("finding_id"),
+                            "suggestion_id": prior_rec.get("suggestion_id"),
+                            "row_number": row_k,
+                            "column_name": col_k,
+                            "original_value": sugg.get("original_value"),
+                            "decision": rev_status,
+                            "rule_context_hash": prior_rec.get("rule_context_hash"),
+                        }
                         s_evidence["rule_applied"] = (
                             "Verified legitimate value retained across re-evaluation"
                             if matched_res == "verified"
                             else "Dismissed false positive retained across re-evaluation"
                         )
-                        s_explanation = f"{s_explanation} [Retained prior decision: {matched_res}]"
+                        s_explanation = f"{s_explanation} [Retained prior decision: {rev_status}]"
                         preserved_anom_keys.add((row_k, col_k))
+                        breakdown_item = {
+                            "row_number": row_k,
+                            "column_name": col_k,
+                            "observed_value": sugg.get("original_value"),
+                            "review_status": rev_status,
+                        }
+                        if matched_res == "verified":
+                            verified_legitimate_items.append(breakdown_item)
+                        else:
+                            dismissed_alerts_items.append(breakdown_item)
 
                 db.add(
                     CorrectionSuggestion(
@@ -434,17 +522,37 @@ def execute_analysis_run(
                 )
 
             unified_report = result.get("unified_report", {})
+            unified_report["execution_metrics"] = {
+                "wall_clock_ms": exec_telemetry.get("wall_clock_ms"),
+                "heap_memory_mb": exec_telemetry.get("heap_memory_mb"),
+                "process_memory_mb": exec_telemetry.get("process_memory_mb"),
+            }
             if preserved_anom_keys and isinstance(unified_report.get("newly_discovered_anomalies"), list):
                 unified_report["newly_discovered_anomalies"] = [
                     a
                     for a in unified_report["newly_discovered_anomalies"]
                     if (a.get("row_number"), a.get("column_name")) not in preserved_anom_keys
                 ]
+            actual_applied_entries = [
+                e
+                for e in corrected_cells_history
+                if e.get("action_type") not in ("anomaly_verified", "anomaly_dismissed")
+            ]
+            unified_report["total_issues"] = unresolved_findings_count
+            unified_report["post_validation_breakdown"] = {
+                "confirmed_issues_remaining_count": unresolved_findings_count,
+                "verified_legitimate_count": len(verified_legitimate_items),
+                "dismissed_alerts_count": len(dismissed_alerts_items),
+                "newly_discovered_anomalies_count": len(unified_report.get("newly_discovered_anomalies") or []),
+                "corrections_applied_count": len(actual_applied_entries),
+                "verified_legitimate": verified_legitimate_items,
+                "dismissed_alerts": dismissed_alerts_items,
+            }
             run.status = "completed"
             run.current_stage = "completed"
             run.agent_states = result.get("agent_states", run.agent_states)
             run.summary_report = unified_report
-            run.total_issues = int(unified_report.get("total_issues", 0))
+            run.total_issues = unresolved_findings_count
             run.affected_rows = int(unified_report.get("affected_rows", 0))
             run.completed_at = datetime.now(timezone.utc)
             db.commit()
@@ -463,6 +571,50 @@ def execute_analysis_run(
                     err_db.rollback()
         except Exception:
             pass
+
+
+def _collect_dropped_original_rows(history_entries: List[Dict[str, Any]]) -> set[int]:
+    """Return 1-based original row numbers already removed in earlier export batches."""
+    import re
+
+    dropped: Set[int] = set()
+    for entry in history_entries or []:
+        explicit_rows = entry.get("dropped_rows")
+        if isinstance(explicit_rows, list):
+            for r in explicit_rows:
+                try:
+                    dropped.add(int(r))
+                except (TypeError, ValueError):
+                    pass
+            continue
+        act = entry.get("action_type")
+        if act in ("keep_one_remove_duplicates", "merge_records"):
+            applied_str = str(entry.get("applied") or "")
+            m = re.search(r"dropped\s*\[([^\]]+)\]", applied_str)
+            if m:
+                for tok in m.group(1).split(","):
+                    tok = tok.strip()
+                    if tok.isdigit():
+                        dropped.add(int(tok))
+        elif act in ("remove_record", "drop_duplicate_row"):
+            r_num = entry.get("orig_row_number") or entry.get("row_number")
+            if isinstance(r_num, int):
+                dropped.add(r_num)
+    return dropped
+
+
+def _map_original_row_to_current(orig_row: Optional[int], prior_dropped: set[int], total_cur_rows: int) -> Optional[int]:
+    """Translate a 1-based original row number into a 0-based index in the current cleaned DataFrame."""
+    if orig_row is None:
+        return None
+    r_int = int(orig_row)
+    if r_int in prior_dropped:
+        return None
+    shift = sum(1 for d in prior_dropped if d < r_int)
+    idx = (r_int - shift) - 1
+    if 0 <= idx < total_cur_rows:
+        return idx
+    return None
 
 
 def _coerce_value_for_column(series: pd.Series, raw_value: Optional[str]) -> Any:
@@ -491,6 +643,7 @@ def _apply_suggestions_core(
     current_user: User,
     db: Session,
     decision_label_on_apply: Optional[str] = None,
+    allow_review_refresh: bool = False,
 ) -> tuple[CleanedDatasetExport, List[CorrectionSuggestion]]:
     """
     Shared 3-phase engine to apply approved CorrectionSuggestion records onto
@@ -530,8 +683,20 @@ def _apply_suggestions_core(
         .order_by(CleanedDatasetExport.id.desc())
         .first()
     )
+    latest_export_id = latest_run_export.id if latest_run_export else None
     latest_export_stored = latest_run_export.stored_filename if latest_run_export else None
+    latest_export_filename = latest_run_export.filename if latest_run_export else None
     latest_export_rows = latest_run_export.total_rows if latest_run_export else None
+    latest_export_file_size = latest_run_export.file_size if latest_run_export else None
+
+    already_applied_count = (
+        db.query(CorrectionSuggestion)
+        .filter(
+            CorrectionSuggestion.analysis_run_id == run_id,
+            CorrectionSuggestion.status == "applied",
+        )
+        .count()
+    )
 
     existing_export_count = (
         db.query(CleanedDatasetExport)
@@ -560,6 +725,22 @@ def _apply_suggestions_core(
         .filter(DataQualityScore.analysis_run_id == run_id)
         .first()
     )
+    saved_before_qs = summary_report.get("before_quality_score")
+    before_score_dict: Optional[Dict[str, Any]] = (
+        dict(saved_before_qs)
+        if isinstance(saved_before_qs, dict)
+        else (
+            {
+                "overall_score": float(orig_score_row.overall_score),
+                "completeness_score": float(orig_score_row.completeness_score),
+                "uniqueness_score": float(orig_score_row.uniqueness_score),
+                "validity_score": float(orig_score_row.validity_score),
+                "consistency_score": float(orig_score_row.consistency_score),
+            }
+            if orig_score_row is not None
+            else None
+        )
+    )
 
     run_snapshot = _RunSnapshot(
         id=run_id,
@@ -580,13 +761,13 @@ def _apply_suggestions_core(
         ],
         quality_score=(
             _ScoreSnapshot(
-                overall_score=float(orig_score_row.overall_score),
-                completeness_score=float(orig_score_row.completeness_score),
-                uniqueness_score=float(orig_score_row.uniqueness_score),
-                validity_score=float(orig_score_row.validity_score),
-                consistency_score=float(orig_score_row.consistency_score),
+                overall_score=float(before_score_dict["overall_score"]),
+                completeness_score=float(before_score_dict["completeness_score"]),
+                uniqueness_score=float(before_score_dict["uniqueness_score"]),
+                validity_score=float(before_score_dict["validity_score"]),
+                consistency_score=float(before_score_dict["consistency_score"]),
             )
-            if orig_score_row is not None
+            if before_score_dict is not None
             else None
         ),
     )
@@ -605,6 +786,7 @@ def _apply_suggestions_core(
         for s in target_suggestions
     ]
     target_ids = [s.id for s in sugg_snapshots]
+    dataset_csv_delimiter = getattr(dataset, "csv_delimiter", None)
 
     session_factory = _make_session_factory(db)
     # Release DB connection back to pool before expensive Pandas & validation work
@@ -612,22 +794,36 @@ def _apply_suggestions_core(
     db.close()
 
     # --- Phase 2: Pure Pandas processing, validation & export (NO DB connection held) ---
-    base_df = read_full_dataset_from_disk(base_source_path, dataset_file_type).reset_index(drop=True)
+    base_df = read_full_dataset_from_disk(
+        base_source_path,
+        dataset_file_type,
+        delimiter=dataset_csv_delimiter,
+    ).reset_index(drop=True)
 
+    prior_dropped_orig_rows: set[int] = set()
     if (
         latest_export_stored is not None
-        and latest_export_rows == len(base_df)
         and resolve_safe_cleaned_path(latest_export_stored).is_file()
     ):
         df_clean = read_full_dataset_from_disk(
             resolve_safe_cleaned_path(latest_export_stored),
             dataset_file_type,
+            delimiter=dataset_csv_delimiter,
         ).copy().reset_index(drop=True)
+        if len(df_clean) != len(base_df):
+            prior_dropped_orig_rows = _collect_dropped_original_rows(history_entries)
     else:
         df_clean = base_df.copy()
 
     rows_to_drop = set()
     applied_count = 0
+    protected_review_cells = {
+        (int(e["row_number"]), str(e.get("column") or ""))
+        for e in history_entries
+        if e.get("action_type") in ("anomaly_verified", "anomaly_dismissed")
+        and e.get("row_number") is not None
+        and e.get("column")
+    }
 
     for sugg in sugg_snapshots:
         ev = sugg.evidence or {}
@@ -650,8 +846,8 @@ def _apply_suggestions_core(
             dropped_in_group = []
             for r_num in group_rows:
                 if r_num != primary_row:
-                    idx = r_num - 1
-                    if 0 <= idx < len(df_clean):
+                    idx = _map_original_row_to_current(r_num, prior_dropped_orig_rows, len(df_clean))
+                    if idx is not None:
                         rows_to_drop.add(idx)
                         dropped_in_group.append(r_num)
             applied_count += 1
@@ -660,6 +856,7 @@ def _apply_suggestions_core(
                     "suggestion_id": sugg.id,
                     "group_id": ev.get("group_id"),
                     "row_number": primary_row,
+                    "dropped_rows": dropped_in_group,
                     "column": None,
                     "action_type": "keep_one_remove_duplicates",
                     "original": sugg.original_value,
@@ -679,8 +876,9 @@ def _apply_suggestions_core(
             group_rows = ev.get("row_numbers") or []
             primary_row = ev.get("primary_row") or (group_rows[0] if group_rows else None)
             merged_preview = ev.get("merged_preview") or {}
-            if primary_row and 0 <= (primary_row - 1) < len(df_clean):
-                p_idx = primary_row - 1
+            dropped_in_group = []
+            p_idx = _map_original_row_to_current(primary_row, prior_dropped_orig_rows, len(df_clean))
+            if p_idx is not None:
                 for col, m_val in merged_preview.items():
                     if col in df_clean.columns and m_val is not None and _is_empty_val(df_clean.at[p_idx, col]):
                         coerced = _coerce_value_for_column(df_clean[col], str(m_val))
@@ -691,15 +889,17 @@ def _apply_suggestions_core(
                         df_clean.at[p_idx, col] = coerced
                 for r_num in group_rows:
                     if r_num != primary_row:
-                        idx = r_num - 1
-                        if 0 <= idx < len(df_clean):
+                        idx = _map_original_row_to_current(r_num, prior_dropped_orig_rows, len(df_clean))
+                        if idx is not None:
                             rows_to_drop.add(idx)
+                            dropped_in_group.append(r_num)
             applied_count += 1
             history_entries.append(
                 {
                     "suggestion_id": sugg.id,
                     "group_id": ev.get("group_id"),
                     "row_number": primary_row,
+                    "dropped_rows": dropped_in_group,
                     "column": None,
                     "action_type": "merge_records",
                     "original": sugg.original_value,
@@ -707,14 +907,16 @@ def _apply_suggestions_core(
                 }
             )
         elif sugg.action_type == "remove_record" and sugg.row_number:
-            idx = sugg.row_number - 1
-            if 0 <= idx < len(df_clean):
+            idx = _map_original_row_to_current(sugg.row_number, prior_dropped_orig_rows, len(df_clean))
+            if idx is not None:
                 rows_to_drop.add(idx)
                 applied_count += 1
                 history_entries.append(
                     {
                         "suggestion_id": sugg.id,
                         "row_number": sugg.row_number,
+                        "orig_row_number": sugg.row_number,
+                        "dropped_rows": [sugg.row_number],
                         "column": sugg.target_column,
                         "action_type": "remove_record",
                         "original": sugg.original_value,
@@ -722,8 +924,8 @@ def _apply_suggestions_core(
                     }
                 )
         elif sugg.action_type == "set_missing" and sugg.target_column and sugg.target_column in df_clean.columns and sugg.row_number:
-            idx = sugg.row_number - 1
-            if 0 <= idx < len(df_clean):
+            idx = _map_original_row_to_current(sugg.row_number, prior_dropped_orig_rows, len(df_clean))
+            if idx is not None:
                 df_clean.at[idx, sugg.target_column] = pd.NA
                 applied_count += 1
                 history_entries.append(
@@ -737,14 +939,16 @@ def _apply_suggestions_core(
                     }
                 )
         elif sugg.action_type == "drop_duplicate_row" and sugg.row_number:
-            idx = sugg.row_number - 1
-            if 0 <= idx < len(df_clean):
+            idx = _map_original_row_to_current(sugg.row_number, prior_dropped_orig_rows, len(df_clean))
+            if idx is not None:
                 rows_to_drop.add(idx)
                 applied_count += 1
                 history_entries.append(
                     {
                         "suggestion_id": sugg.id,
                         "row_number": sugg.row_number,
+                        "orig_row_number": sugg.row_number,
+                        "dropped_rows": [sugg.row_number],
                         "column": None,
                         "action_type": "drop_duplicate_row",
                         "original": sugg.original_value,
@@ -752,8 +956,10 @@ def _apply_suggestions_core(
                     }
                 )
         elif sugg.target_column and sugg.target_column in df_clean.columns and sugg.row_number:
-            idx = sugg.row_number - 1
-            if 0 <= idx < len(df_clean):
+            if (int(sugg.row_number), str(sugg.target_column)) in protected_review_cells:
+                continue
+            idx = _map_original_row_to_current(sugg.row_number, prior_dropped_orig_rows, len(df_clean))
+            if idx is not None:
                 coerced = _coerce_value_for_column(df_clean[sugg.target_column], sugg.proposed_value)
                 if pd.api.types.is_integer_dtype(df_clean[sugg.target_column]) and isinstance(coerced, float):
                     df_clean[sugg.target_column] = df_clean[sugg.target_column].astype(float)
@@ -766,7 +972,7 @@ def _apply_suggestions_core(
                     {
                         "suggestion_id": sugg.id,
                         "issue_category": sugg.issue_category,
-                        "row_number": sugg.row_number,
+                        "row_number": idx + 1,
                         "column": sugg.target_column,
                         "action_type": sugg.action_type,
                         "original": sugg.original_value,
@@ -791,40 +997,67 @@ def _apply_suggestions_core(
             else:
                 adjusted_history.append(entry)
         history_entries = adjusted_history
+    run_snapshot.corrected_cells_history = list(history_entries)
 
-    version_num = existing_export_count + 2
+    version_num = (existing_export_count + 1) if latest_export_id is not None else (existing_export_count + 2)
     dataset_version_label = f"v{version_num} (Cleaned)"
     effective_val_rules = _merge_validation_rules(
         summary_report.get("invalid_overview", {}).get("rule_config_used") or {},
         compiled_db_rules,
     )
 
+    cumulative_approved_count = already_applied_count + len(sugg_snapshots)
+    cumulative_applied_count = already_applied_count + applied_count
+
     validation_report = validate_cleaned_dataset(
         df_clean=df_clean,
         original_run=run_snapshot,
         dataset_version=dataset_version_label,
-        corrections_approved_count=len(sugg_snapshots),
-        corrections_applied_count=applied_count,
+        corrections_approved_count=cumulative_approved_count,
+        corrections_applied_count=cumulative_applied_count,
         validation_rules_override=effective_val_rules,
     )
+    validation_report["last_batch_applied_count"] = applied_count
 
-    if dataset_file_type == "csv":
-        buf = io.StringIO()
-        df_clean.to_csv(buf, index=False)
-        cleaned_bytes = buf.getvalue().encode("utf-8")
-        cleaned_ext = "csv"
+    can_reuse_existing_file = (
+        allow_review_refresh
+        and applied_count == 0
+        and not rows_to_drop
+        and latest_export_id is not None
+        and latest_export_stored is not None
+        and resolve_safe_cleaned_path(latest_export_stored).is_file()
+    )
+
+    if can_reuse_existing_file:
+        stored_filename = latest_export_stored
+        clean_display_name = latest_export_filename or f"cleaned_v{version_num}_{dataset_filename}"
+        cleaned_bytes_len = int(latest_export_file_size or resolve_safe_cleaned_path(latest_export_stored).stat().st_size)
+        wrote_new_file = False
     else:
-        buf = io.BytesIO()
-        with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-            df_clean.to_excel(writer, index=False)
-        cleaned_bytes = buf.getvalue()
-        cleaned_ext = "xlsx"
+        if dataset_file_type == "csv":
+            eff_export_sep = dataset_csv_delimiter
+            if not eff_export_sep:
+                with base_source_path.open("rb") as fh:
+                    eff_export_sep = detect_csv_delimiter_from_bytes(fh.read(131072))[2].delimiter
+            buf = io.StringIO()
+            df_clean.to_csv(buf, index=False, sep=eff_export_sep or ",")
+            cleaned_bytes = buf.getvalue().encode("utf-8")
+            cleaned_ext = "csv"
+        else:
+            buf = io.BytesIO()
+            with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+                df_clean.to_excel(writer, index=False)
+            cleaned_bytes = buf.getvalue()
+            cleaned_ext = "xlsx"
 
-    stored_filename, _ = save_cleaned_file(cleaned_bytes, cleaned_ext)
-    clean_display_name = f"cleaned_v{version_num}_{dataset_filename}"
+        stored_filename, _ = save_cleaned_file(cleaned_bytes, cleaned_ext)
+        clean_display_name = f"cleaned_v{version_num}_{dataset_filename}"
+        cleaned_bytes_len = len(cleaned_bytes)
+        wrote_new_file = True
 
     # --- Phase 3: Reopen a short-lived session for transactional DB persistence ---
     write_db = session_factory()
+    old_stored_to_delete: Optional[str] = None
     try:
         db_run = write_db.query(AnalysisRun).filter(AnalysisRun.id == run_id).first()
         if db_run is None:
@@ -833,40 +1066,75 @@ def _apply_suggestions_core(
                 detail="Analysis run not found.",
             )
 
-        fresh_suggs = (
-            write_db.query(CorrectionSuggestion)
-            .filter(
-                CorrectionSuggestion.id.in_(target_ids),
-                CorrectionSuggestion.analysis_run_id == run_id,
-                CorrectionSuggestion.status == "approved",
+        fresh_suggs: List[CorrectionSuggestion] = []
+        if target_ids:
+            fresh_suggs = (
+                write_db.query(CorrectionSuggestion)
+                .filter(
+                    CorrectionSuggestion.id.in_(target_ids),
+                    CorrectionSuggestion.analysis_run_id == run_id,
+                    CorrectionSuggestion.status == "approved",
+                )
+                .order_by(CorrectionSuggestion.id.asc())
+                .all()
             )
-            .order_by(CorrectionSuggestion.id.asc())
-            .all()
-        )
-        if len(fresh_suggs) != len(target_ids):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="One or more corrections were already applied or modified.",
-            )
+            if len(fresh_suggs) != len(target_ids):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="One or more corrections were already applied or modified.",
+                )
 
-        export_record = CleanedDatasetExport(
-            analysis_run_id=run_id,
-            dataset_id=dataset_id,
-            user_id=user_id,
-            filename=clean_display_name[:255],
-            stored_filename=stored_filename,
-            file_type=dataset_file_type,
-            file_size=len(cleaned_bytes),
-            total_rows=int(df_clean.shape[0]),
-            total_columns=int(df_clean.shape[1]),
-            applied_corrections_count=applied_count,
-            validation_report=validation_report,
-        )
-        write_db.add(export_record)
+        if latest_export_id is not None:
+            export_record = (
+                write_db.query(CleanedDatasetExport)
+                .filter(CleanedDatasetExport.id == latest_export_id)
+                .first()
+            )
+        else:
+            export_record = None
+
+        if export_record is not None:
+            if wrote_new_file and export_record.stored_filename != stored_filename:
+                old_stored_to_delete = export_record.stored_filename
+            export_record.filename = clean_display_name[:255]
+            export_record.stored_filename = stored_filename
+            export_record.file_size = cleaned_bytes_len
+            export_record.total_rows = int(df_clean.shape[0])
+            export_record.total_columns = int(df_clean.shape[1])
+            export_record.applied_corrections_count = cumulative_applied_count
+            export_record.validation_report = validation_report
+        else:
+            export_record = CleanedDatasetExport(
+                analysis_run_id=run_id,
+                dataset_id=dataset_id,
+                user_id=user_id,
+                filename=clean_display_name[:255],
+                stored_filename=stored_filename,
+                file_type=dataset_file_type,
+                file_size=cleaned_bytes_len,
+                total_rows=int(df_clean.shape[0]),
+                total_columns=int(df_clean.shape[1]),
+                applied_corrections_count=cumulative_applied_count,
+                validation_report=validation_report,
+            )
+            write_db.add(export_record)
 
         db_run.corrected_cells_history = history_entries
         for sugg in fresh_suggs:
             sugg.status = "applied"
+            if sugg.issue_category == "statistical_anomaly":
+                ev_copy = dict(sugg.evidence or {})
+                ev_copy["review_status"] = "applied"
+                sugg.evidence = ev_copy
+                _update_matching_anomaly_finding(
+                    run=db_run,
+                    dataset=None,
+                    sugg=sugg,
+                    review_status="applied",
+                    db=write_db,
+                    notes=f"Applied to {clean_display_name[:120]}",
+                    dataset_id=dataset_id,
+                )
             if decision_label_on_apply:
                 write_db.add(
                     CorrectionDecision(
@@ -878,7 +1146,61 @@ def _apply_suggestions_core(
                     )
                 )
 
+        # Persist recalculated DataQualityScore while preserving initial before_quality_score
+        updated_qs = validation_report.get("updated_score") or {}
+        db_sr = dict(db_run.summary_report or {})
+        if before_score_dict is not None and "before_quality_score" not in db_sr:
+            db_sr["before_quality_score"] = before_score_dict
+        if updated_qs:
+            db_sr["updated_quality_score"] = updated_qs
+            qs_row = (
+                write_db.query(DataQualityScore)
+                .filter(DataQualityScore.analysis_run_id == run_id)
+                .first()
+            )
+            if qs_row is not None:
+                qs_row.overall_score = float(updated_qs["overall_score"])
+                qs_row.completeness_score = float(updated_qs["completeness_score"])
+                qs_row.uniqueness_score = float(updated_qs["uniqueness_score"])
+                qs_row.validity_score = float(updated_qs["validity_score"])
+                qs_row.consistency_score = float(updated_qs["consistency_score"])
+                if isinstance(updated_qs.get("severity_breakdown"), dict):
+                    qs_row.severity_breakdown = updated_qs["severity_breakdown"]
+
+        dup_val = validation_report.get("duplicate_validation") or {}
+        if dup_val:
+            dup_ov = dict(db_sr.get("duplicate_overview") or {})
+            dup_ov.setdefault("initial_exact_duplicate_count", dup_ov.get("exact_duplicate_count", 0))
+            dup_ov.setdefault("initial_total_duplicate_groups", dup_ov.get("total_duplicate_groups", 0))
+            dup_ov["exact_duplicate_count"] = int(dup_val.get("remaining_exact_duplicate_rows", 0))
+            dup_ov["exact_duplicate_groups"] = int(dup_val.get("remaining_exact_duplicate_groups", 0))
+            dup_ov["key_duplicate_count"] = int(dup_val.get("remaining_key_duplicate_groups", 0))
+            dup_ov["near_duplicate_count"] = int(dup_val.get("remaining_near_duplicate_groups", 0))
+            dup_ov["composite_duplicate_count"] = int(dup_val.get("remaining_composite_duplicate_groups", 0))
+            dup_ov["total_duplicate_groups"] = int(dup_val.get("remaining_duplicate_groups", 0))
+            dup_ov["resolved_duplicate_groups"] = int(dup_val.get("resolved_duplicate_groups", 0))
+            dup_ov["resolved_duplicate_rows"] = int(dup_val.get("resolved_duplicate_rows", 0))
+            dup_ov["kept_duplicate_groups"] = int(dup_val.get("kept_duplicate_groups", 0))
+            dup_ov["dismissed_duplicate_groups"] = int(dup_val.get("dismissed_duplicate_groups", 0))
+            dup_ov["remaining_unresolved_groups"] = int(dup_val.get("remaining_unresolved_groups", 0))
+            db_sr["duplicate_overview"] = dup_ov
+
+        db_run.total_issues = int(validation_report.get("confirmed_issues_remaining_count", db_run.total_issues))
+        db_sr["total_issues"] = db_run.total_issues
+        db_sr["post_validation_breakdown"] = {
+            "confirmed_issues_remaining": validation_report.get("confirmed_issues_remaining_count", 0),
+            "verified_legitimate": validation_report.get("verified_legitimate_count", 0),
+            "dismissed_alerts": validation_report.get("dismissed_alerts_count", 0),
+            "newly_discovered": validation_report.get("newly_discovered_count", 0),
+            "corrections_applied": cumulative_applied_count,
+            "issues_resolved": validation_report.get("issues_resolved_count", 0),
+            "duplicate_validation": dup_val,
+        }
+        db_run.summary_report = db_sr
+
         write_db.commit()
+        if wrote_new_file and old_stored_to_delete and old_stored_to_delete != stored_filename:
+            delete_cleaned_file(old_stored_to_delete)
         write_db.refresh(export_record)
         for sugg in fresh_suggs:
             write_db.refresh(sugg)
@@ -887,7 +1209,8 @@ def _apply_suggestions_core(
         return export_record, fresh_suggs
     except Exception:
         write_db.rollback()
-        delete_cleaned_file(stored_filename)
+        if wrote_new_file:
+            delete_cleaned_file(stored_filename)
         raise
     finally:
         write_db.close()
@@ -922,10 +1245,14 @@ def apply_approved_corrections(
     dataset: Dataset,
     current_user: User,
     db: Session,
+    include_anomaly_reviews: bool = False,
 ) -> CleanedDatasetExport:
     """
     Apply ONLY user-approved corrections onto a separate cleaned copy of the dataset,
     then run deterministic Post-Correction Validation without triggering a new correction cycle.
+    When `include_anomaly_reviews=True` and no new approved corrections exist, refreshes
+    the active cleaned export and Post-Correction Validation Report with verified/dismissed
+    anomaly decisions without counting them as applied corrections.
     Original uploaded files remain completely immutable.
     """
     approved_suggestions = (
@@ -939,10 +1266,26 @@ def apply_approved_corrections(
     )
 
     if not approved_suggestions:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No approved correction suggestions available to apply. Approve at least one suggestion first.",
+        if not include_anomaly_reviews:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No approved correction suggestions available to apply. Approve at least one suggestion first.",
+            )
+        has_anomaly_reviews = (
+            db.query(CorrectionSuggestion)
+            .filter(
+                CorrectionSuggestion.analysis_run_id == run.id,
+                CorrectionSuggestion.issue_category == "statistical_anomaly",
+                CorrectionSuggestion.status.in_(["verified", "verified_legitimate", "dismissed"]),
+            )
+            .count()
+            > 0
         )
+        if not has_anomaly_reviews:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No approved corrections or anomaly review decisions available to apply.",
+            )
 
     export_record, _ = _apply_suggestions_core(
         run=run,
@@ -950,6 +1293,7 @@ def apply_approved_corrections(
         target_suggestions=approved_suggestions,
         current_user=current_user,
         db=db,
+        allow_review_refresh=include_anomaly_reviews,
     )
     return export_record
 
@@ -1129,7 +1473,11 @@ def _resolve_run_dataframe(run: AnalysisRun, dataset: Dataset, db: Session) -> p
         )
     else:
         source_path = resolve_safe_file_path(dataset.stored_filename)
-    return read_full_dataset_from_disk(source_path, dataset.file_type).reset_index(drop=True)
+    return read_full_dataset_from_disk(
+        source_path,
+        dataset.file_type,
+        delimiter=getattr(dataset, "csv_delimiter", None),
+    ).reset_index(drop=True)
 
 
 def set_duplicate_group_action(
@@ -1273,6 +1621,18 @@ def rescan_duplicates_for_run(
     dataset_id = dataset.id
     file_type = dataset.file_type
     source_path = _resolve_run_source_path(run.source_export_id, dataset.stored_filename, db)
+    if run.source_export_id is None:
+        latest_run_export = (
+            db.query(CleanedDatasetExport)
+            .filter(CleanedDatasetExport.analysis_run_id == run_id)
+            .order_by(CleanedDatasetExport.id.desc())
+            .first()
+        )
+        if (
+            latest_run_export is not None
+            and resolve_safe_cleaned_path(latest_run_export.stored_filename).is_file()
+        ):
+            source_path = resolve_safe_cleaned_path(latest_run_export.stored_filename)
     existing_applied_dups = (
         db.query(CorrectionSuggestion)
         .filter(
@@ -1282,11 +1642,19 @@ def rescan_duplicates_for_run(
         )
         .all()
     )
-    applied_group_ids = {(s.evidence or {}).get("group_id") for s in existing_applied_dups}
+    applied_group_signatures = {
+        str(s.original_value or "").strip()
+        for s in existing_applied_dups
+        if s.original_value
+    }
     # Release DB connection before Pandas + RapidFuzz duplicate scanning
     db.rollback()
 
-    df = read_full_dataset_from_disk(source_path, file_type).reset_index(drop=True)
+    df = read_full_dataset_from_disk(
+        source_path,
+        file_type,
+        delimiter=getattr(dataset, "csv_delimiter", None),
+    ).reset_index(drop=True)
     dup_report = run_duplicate_agent(
         df=df,
         duplicate_columns=key_columns,
@@ -1333,8 +1701,18 @@ def rescan_duplicates_for_run(
     created_suggs: List[CorrectionSuggestion] = []
     for grp in dup_report.get("duplicate_groups", [])[:40]:
         gid = grp.get("group_id")
-        if gid in applied_group_ids:
-            continue
+        matching_preview_sig = ", ".join(
+            f"{k}={v}" for k, v in (grp.get("matching_values") or {}).items()
+        ).strip()
+        if matching_preview_sig and matching_preview_sig in applied_group_signatures:
+            # Skip only groups whose exact matching signature was already intentionally kept untouched
+            kept_same = any(
+                (s.action_type in ("keep_all", "mark_not_duplicate"))
+                and str(s.original_value or "").strip() == matching_preview_sig
+                for s in existing_applied_dups
+            )
+            if kept_same:
+                continue
         evidence = build_intelligent_duplicate_evidence(grp)
         rec_action = grp.get("recommended_action", "manual_review")
         primary_row = grp.get("primary_row")
@@ -1456,13 +1834,18 @@ def rescan_anomalies_for_run(
             CorrectionSuggestion.analysis_run_id == run_id,
             CorrectionSuggestion.issue_category == "statistical_anomaly",
             CorrectionSuggestion.status.in_(
-                ["verified", "dismissed", "correction_proposed", "approved", "applied"]
+                ["verified", "verified_legitimate", "dismissed", "correction_proposed", "approved", "applied"]
             ),
         )
         .order_by(CorrectionSuggestion.id.asc())
         .all()
     )
     preserved_keys = {(s.row_number, s.target_column) for s in preserved_anomaly_suggs}
+    resolved_non_finding_keys = {
+        (s.row_number, s.target_column)
+        for s in preserved_anomaly_suggs
+        if s.status in ("verified", "verified_legitimate", "dismissed")
+    }
     preserved_ids = [s.id for s in preserved_anomaly_suggs if s.status != "applied"]
     # Release DB connection before Isolation Forest anomaly computation
     db.rollback()
@@ -1490,11 +1873,13 @@ def rescan_anomalies_for_run(
         CorrectionSuggestion.analysis_run_id == run_id,
         CorrectionSuggestion.issue_category == "statistical_anomaly",
         ~CorrectionSuggestion.status.in_(
-            ["verified", "dismissed", "correction_proposed", "approved", "applied"]
+            ["verified", "verified_legitimate", "dismissed", "correction_proposed", "approved", "applied"]
         ),
     ).delete(synchronize_session=False)
 
     for item in anomaly_report.get("findings", []):
+        if (item.get("row_number"), item.get("column_name")) in resolved_non_finding_keys:
+            continue
         db.add(
             AgentFinding(
                 analysis_run_id=run_id,
@@ -1519,7 +1904,7 @@ def rescan_anomalies_for_run(
     model_config = anomaly_report.get("model_config", {})
     created_suggs: List[CorrectionSuggestion] = []
 
-    for anom in anomaly_report.get("anomalies", [])[:30]:
+    for anom in anomaly_report.get("anomalies", []):
         if (anom["row_number"], anom["column_name"]) in preserved_keys:
             continue
         col_name = anom["column_name"]
@@ -1604,6 +1989,349 @@ def rescan_anomalies_for_run(
     }
 
 
+def _extract_anomaly_method_from_title(title: Optional[str]) -> Optional[str]:
+    if not title:
+        return None
+    for method_name in (
+        "Isolation Forest",
+        "Modified Z-Score",
+        "Standard Z-Score",
+        "IQR",
+    ):
+        if f"({method_name})" in title:
+            return method_name
+    return None
+
+
+def _compute_fallback_robust_z(orig_val: Any, col_stats: Dict[str, Any]) -> float:
+    if orig_val is None:
+        return 0.0
+    try:
+        v = float(str(orig_val).strip().replace(",", ""))
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(v):
+        return 0.0
+    mad_v = float(col_stats.get("mad") or 0.0)
+    med_v = float(col_stats.get("median") or 0.0)
+    std_v = float(col_stats.get("std") or 0.0)
+    mean_v = float(col_stats.get("mean") or 0.0)
+    if mad_v > 0:
+        return round(abs(0.6745 * (v - med_v) / mad_v), 2)
+    if std_v > 0:
+        return round(abs((v - mean_v) / std_v), 2)
+    return 0.0
+
+
+def ensure_anomaly_suggestions_for_run(
+    run: AnalysisRun,
+    db: Session,
+) -> List[CorrectionSuggestion]:
+    """
+    Ensure every persisted statistical anomaly AgentFinding AND every unresolved statistical
+    outlier reported in the latest Post-Correction Validation `issues_remaining` has a
+    corresponding CorrectionSuggestion (and AgentFinding if absent) for the Anomalies tab,
+    without duplicating existing suggestions or reopening verified, dismissed, or applied findings.
+    """
+    if run.status != "completed":
+        return []
+
+    anom_findings = (
+        db.query(AgentFinding)
+        .filter(
+            AgentFinding.analysis_run_id == run.id,
+            AgentFinding.agent_name == "anomaly",
+        )
+        .order_by(AgentFinding.id.asc())
+        .all()
+    )
+    latest_export = (
+        db.query(CleanedDatasetExport)
+        .filter(CleanedDatasetExport.analysis_run_id == run.id)
+        .order_by(CleanedDatasetExport.id.desc())
+        .first()
+    )
+    remaining_anom_entries = [
+        item
+        for item in ((latest_export.validation_report or {}).get("issues_remaining") or [] if latest_export else [])
+        if item.get("issue_type") in ("statistical_anomaly", "numerical_anomaly")
+        and item.get("row_number") is not None
+        and item.get("column_name")
+    ]
+    if not anom_findings and not remaining_anom_entries:
+        return []
+
+    existing_suggs = (
+        db.query(CorrectionSuggestion)
+        .filter(
+            CorrectionSuggestion.analysis_run_id == run.id,
+            CorrectionSuggestion.issue_category == "statistical_anomaly",
+        )
+        .all()
+    )
+    existing_keys: Set[Tuple[int, str]] = {
+        (int(s.row_number), str(s.target_column or ""))
+        for s in existing_suggs
+        if s.row_number is not None and s.target_column
+    }
+    existing_sugg_ids: Set[int] = {s.id for s in existing_suggs}
+    finding_keys: Set[Tuple[int, str]] = {
+        (int(f.row_number), str(f.column_name or ""))
+        for f in anom_findings
+        if f.row_number is not None and f.column_name
+    }
+
+    # Index prior non-mutating reviews, applied anomaly replacements, and row-shifted existing suggestions in history
+    history_resolutions: Dict[Tuple[int, str], Dict[str, Any]] = {}
+    applied_replace_keys: Set[Tuple[int, str]] = set()
+    shifted_existing_entries: Dict[Tuple[int, str], Dict[str, Any]] = {}
+    for entry in (run.corrected_cells_history or []):
+        r_num = entry.get("row_number")
+        col = str(entry.get("column") or "")
+        if r_num is None or not col:
+            continue
+        k = (int(r_num), col)
+        act = entry.get("action_type")
+        if entry.get("suggestion_id") in existing_sugg_ids:
+            shifted_existing_entries[k] = entry
+        if act in ("anomaly_verified", "anomaly_dismissed"):
+            history_resolutions[k] = entry
+        elif entry.get("issue_category") == "statistical_anomaly" and act == "replace_value":
+            applied_replace_keys.add(k)
+
+    summary_report = run.summary_report or {}
+    anom_overview = summary_report.get("anomaly_overview") or {}
+    col_profiles = anom_overview.get("column_profiles") or {}
+    analyzed_features = list(anom_overview.get("analyzed_columns") or [])
+    model_config = summary_report.get("anomaly_model_config") or {}
+
+    candidates: List[Dict[str, Any]] = []
+    for finding in anom_findings:
+        if finding.row_number is None or not finding.column_name:
+            continue
+        candidates.append(
+            {
+                "row_number": int(finding.row_number),
+                "column_name": str(finding.column_name),
+                "severity": finding.severity,
+                "observed_value": finding.observed_value,
+                "score_or_metric": finding.score_or_metric,
+                "title": finding.title,
+                "description": finding.description,
+                "recommendation": finding.recommendation,
+                "affected_percentage": finding.affected_percentage,
+                "details": dict(finding.details or {}),
+                "column_profile": None,
+                "analyzed_columns": None,
+                "model_config": None,
+                "needs_finding": False,
+            }
+        )
+
+    for rem in remaining_anom_entries:
+        r_int = int(rem["row_number"])
+        col_name = str(rem["column_name"])
+        key = (r_int, col_name)
+        if key in finding_keys or key in existing_keys or key in applied_replace_keys:
+            continue
+        hist_entry = history_resolutions.get(key)
+        if hist_entry and hist_entry.get("suggestion_id") in existing_sugg_ids:
+            continue
+        shifted_entry = shifted_existing_entries.get(key)
+        if shifted_entry and (
+            shifted_entry.get("original") is None
+            or _normalize_scalar_token(shifted_entry.get("original")) == _normalize_scalar_token(rem.get("observed_value"))
+        ):
+            continue
+        candidates.append(
+            {
+                "row_number": r_int,
+                "column_name": col_name,
+                "severity": rem.get("severity") or "Medium",
+                "observed_value": rem.get("observed_value"),
+                "score_or_metric": rem.get("score_or_metric"),
+                "title": rem.get("title"),
+                "description": rem.get("description"),
+                "recommendation": rem.get("recommendation"),
+                "affected_percentage": rem.get("affected_percentage"),
+                "details": dict(rem.get("details") or {}),
+                "column_profile": rem.get("column_profile"),
+                "analyzed_columns": rem.get("analyzed_columns"),
+                "model_config": rem.get("model_config"),
+                "needs_finding": True,
+            }
+        )
+
+    created: List[CorrectionSuggestion] = []
+    for cand in candidates:
+        r_int = cand["row_number"]
+        col_name = cand["column_name"]
+        key = (r_int, col_name)
+
+        if key in existing_keys or key in applied_replace_keys:
+            continue
+
+        details = dict(cand["details"] or {})
+        detail_rev = details.get("review_status")
+        if detail_rev == "applied":
+            continue
+
+        selected_method = (
+            details.get("selected_method")
+            or _extract_anomaly_method_from_title(cand.get("title"))
+            or "Isolation Forest"
+        )
+        anom_cat_profiles = anom_overview.get("categorical_profiles") or {}
+        if selected_method == "Frequency Rarity":
+            col_stats = {
+                **(anom_cat_profiles.get(col_name) or cand.get("column_profile") or {}),
+                "optional_statistical_estimate": details.get("optional_statistical_estimate"),
+                "core_categories": details.get("core_categories") or (anom_cat_profiles.get(col_name) or {}).get("core_categories"),
+            }
+        else:
+            col_stats = dict(col_profiles.get(col_name) or cand.get("column_profile") or {})
+        orig_val = details.get("suspicious_value", cand.get("observed_value"))
+        hist_entry = history_resolutions.get(key)
+        hist_matches = bool(
+            hist_entry
+            and (
+                hist_entry.get("original") is None
+                or _normalize_scalar_token(hist_entry.get("original")) == _normalize_scalar_token(orig_val)
+            )
+        )
+
+        s_status = "pending"
+        s_proposed = "Manual review required (no auto-replace)"
+        s_strategy = "Manual outlier verification (preserve legitimate extremes)"
+        if detail_rev == "verified_legitimate" or (
+            hist_matches and hist_entry.get("action_type") == "anomaly_verified"
+        ):
+            s_status = "verified"
+            s_proposed = "Verified legitimate (keep original)"
+            s_strategy = "Verified legitimate extreme (original preserved)"
+        elif detail_rev == "dismissed" or (
+            hist_matches and hist_entry.get("action_type") == "anomaly_dismissed"
+        ):
+            s_status = "dismissed"
+            s_proposed = "Dismissed (false positive)"
+            s_strategy = "Dismissed false positive alert (original preserved)"
+        score_val = details.get("anomaly_score")
+        if score_val is None:
+            score_val = cand.get("score_or_metric")
+        if score_val is None:
+            score_val = 0.0
+
+        robust_z_raw = details.get("robust_z_score")
+        robust_z = (
+            float(robust_z_raw)
+            if robust_z_raw is not None
+            else _compute_fallback_robust_z(orig_val, col_stats)
+        )
+        eff_analyzed = list(cand.get("analyzed_columns") or analyzed_features)
+        eff_model_config = details.get("model_config") or cand.get("model_config") or model_config
+        applicable_bounds = details.get("applicable_bounds")
+        if not applicable_bounds and selected_method == "Isolation Forest" and details.get("anomaly_score") is not None:
+            applicable_bounds = (
+                f"Isolation Forest decision_score={float(score_val)} "
+                f"(contamination={eff_model_config.get('contamination', 'auto')})"
+            )
+
+        evidence = build_anomaly_evidence(
+            col_name=col_name,
+            row_number=r_int,
+            original_val=orig_val,
+            proposed_median=col_stats.get("median"),
+            anomaly_score=float(score_val),
+            robust_z=robust_z,
+            analyzed_features=eff_analyzed,
+            col_stats=col_stats,
+            model_config=eff_model_config,
+            newly_discovered=bool(details.get("newly_discovered", False)),
+            selected_method=selected_method,
+            distribution_type=details.get("distribution_type") or col_stats.get("distribution_type"),
+            method_selection_reason=details.get("method_selection_reason"),
+            applicable_bounds=applicable_bounds,
+            other_methods_flagged=list(details.get("other_methods_flagged") or []),
+            low_statistical_confidence=bool(details.get("low_statistical_confidence", False)),
+        )
+        ev_dump = evidence.model_dump()
+        if s_status == "verified":
+            ev_dump["requires_manual_review"] = False
+            ev_dump["review_status"] = "verified_legitimate"
+        elif s_status == "dismissed":
+            ev_dump["requires_manual_review"] = False
+            ev_dump["review_status"] = "dismissed"
+
+        if cand["needs_finding"] and key not in finding_keys:
+            finding_details = {
+                **details,
+                "row_number": r_int,
+                "column_name": col_name,
+                "suspicious_value": orig_val,
+                "selected_method": selected_method,
+                "anomaly_score": float(score_val),
+                "robust_z_score": robust_z,
+                "severity": cand["severity"],
+                "model_config": eff_model_config,
+            }
+            if s_status == "verified":
+                finding_details["review_status"] = "verified_legitimate"
+                finding_details["verified_legitimate"] = True
+            elif s_status == "dismissed":
+                finding_details["review_status"] = "dismissed"
+                finding_details["dismissed"] = True
+            db.add(
+                AgentFinding(
+                    analysis_run_id=run.id,
+                    agent_name="anomaly",
+                    issue_type="statistical_anomaly",
+                    severity=cand["severity"],
+                    column_name=col_name,
+                    row_number=r_int,
+                    affected_count=1,
+                    affected_percentage=cand.get("affected_percentage"),
+                    observed_value=str(orig_val if orig_val is not None else ""),
+                    score_or_metric=float(score_val),
+                    title=cand.get("title") or f"Statistical outlier in '{col_name}' at row {r_int} ({selected_method})",
+                    description=cand.get("description") or evidence.explanation,
+                    recommendation=(
+                        cand.get("recommendation")
+                        or f"Manually verify whether {orig_val} in '{col_name}' (row {r_int}) is a legitimate extreme value. Original values are preserved."
+                    ),
+                    details=finding_details,
+                )
+            )
+            finding_keys.add(key)
+
+        sugg = CorrectionSuggestion(
+            analysis_run_id=run.id,
+            dataset_id=run.dataset_id,
+            agent_source="anomaly",
+            issue_category="statistical_anomaly",
+            severity=cand["severity"],
+            target_column=col_name,
+            row_number=r_int,
+            action_type="manual_review",
+            original_value=str(orig_val if orig_val is not None else ""),
+            proposed_value=s_proposed,
+            strategy=s_strategy,
+            explanation=evidence.explanation,
+            ai_generated=False,
+            explanation_source="Python Rules",
+            evidence=ev_dump,
+            status=s_status,
+        )
+        db.add(sugg)
+        created.append(sugg)
+        existing_keys.add(key)
+
+    if created:
+        db.commit()
+        for s in created:
+            db.refresh(s)
+    return created
+
+
 def _validate_anomaly_replacement_value(
     df: pd.DataFrame,
     col_name: str,
@@ -1635,23 +2363,28 @@ def _validate_anomaly_replacement_value(
             detail=f"Target column '{col_name}' does not exist in dataset.",
         )
 
-    cleaned_num_str = raw_str.replace(",", "")
-    try:
-        parsed_num = float(cleaned_num_str)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Replacement value '{raw_str}' is not a valid number for column '{col_name}'.",
-        ) from exc
+    is_numeric_col = pd.api.types.is_numeric_dtype(df[col_name])
+    if is_numeric_col:
+        cleaned_num_str = raw_str.replace(",", "")
+        try:
+            parsed_num = float(cleaned_num_str)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Replacement value '{raw_str}' is not a valid number for column '{col_name}'.",
+            ) from exc
 
-    if not math.isfinite(parsed_num):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Replacement value '{raw_str}' must be a finite number.",
-        )
+        if not math.isfinite(parsed_num):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Replacement value '{raw_str}' must be a finite number.",
+            )
 
-    formatted_val = str(int(parsed_num)) if parsed_num.is_integer() else str(round(parsed_num, 6)).rstrip("0").rstrip(".")
-    coerced = int(parsed_num) if parsed_num.is_integer() else parsed_num
+        formatted_val = str(int(parsed_num)) if parsed_num.is_integer() else str(round(parsed_num, 6)).rstrip("0").rstrip(".")
+        coerced: Any = int(parsed_num) if parsed_num.is_integer() else parsed_num
+    else:
+        formatted_val = raw_str
+        coerced = raw_str
 
     # Validate against applicable range, business, format, domain, cross-column & reference rules
     if row_number and 1 <= row_number <= len(df):
@@ -1659,6 +2392,8 @@ def _validate_anomaly_replacement_value(
         idx = row_number - 1
         if pd.api.types.is_integer_dtype(df_check[col_name]) and isinstance(coerced, float):
             df_check[col_name] = df_check[col_name].astype(float)
+        elif isinstance(coerced, str) and pd.api.types.is_numeric_dtype(df_check[col_name]):
+            df_check[col_name] = df_check[col_name].astype(object)
         df_check.at[idx, col_name] = coerced
         inv_res = run_invalid_value_agent(df_check, validation_rules=validation_rules)
         row_violations = [
@@ -1682,7 +2417,7 @@ def _validate_anomaly_replacement_value(
 
     return coerced, formatted_val, {
         "validated_replacement": formatted_val,
-        "dtype_checked": "numerical",
+        "dtype_checked": "numerical" if is_numeric_col else "categorical",
         "rules_checked": bool(
             validation_rules.get("ranges")
             or validation_rules.get("business_rules")
@@ -1693,11 +2428,59 @@ def _validate_anomaly_replacement_value(
     }
 
 
+def _update_matching_anomaly_finding(
+    run: AnalysisRun,
+    dataset: Optional[Dataset],
+    sugg: CorrectionSuggestion,
+    review_status: str,
+    db: Session,
+    notes: Optional[str] = None,
+    dataset_id: Optional[int] = None,
+) -> Optional[int]:
+    finding = (
+        db.query(AgentFinding)
+        .filter(
+            AgentFinding.analysis_run_id == run.id,
+            AgentFinding.agent_name == "anomaly",
+            AgentFinding.column_name == sugg.target_column,
+            AgentFinding.row_number == sugg.row_number,
+        )
+        .first()
+    )
+    if finding is None:
+        return None
+    resolved_dataset_id = dataset_id if dataset_id is not None else (dataset.id if dataset is not None else None)
+    details = dict(finding.details or {})
+    now_iso = datetime.now(timezone.utc).isoformat()
+    details.update(
+        {
+            "review_status": review_status,
+            "verified_legitimate": review_status == "verified_legitimate",
+            "dismissed": review_status == "dismissed",
+            "dataset_id": resolved_dataset_id,
+            "analysis_run_id": run.id,
+            "finding_id": finding.id,
+            "suggestion_id": sugg.id,
+            "original_value": sugg.original_value,
+            "review_notes": notes,
+            "reviewed_at": now_iso,
+        }
+    )
+    finding.details = details
+    return finding.id
+
+
 def _upsert_anomaly_history_resolution(
     run: AnalysisRun,
+    dataset: Dataset,
     sugg: CorrectionSuggestion,
     action_type_label: str,
+    review_status: str,
+    finding_id: Optional[int],
+    rule_context_hash: Optional[str],
+    notes: Optional[str] = None,
 ) -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
     history = [
         entry
         for entry in list(run.corrected_cells_history or [])
@@ -1710,11 +2493,18 @@ def _upsert_anomaly_history_resolution(
     history.append(
         {
             "suggestion_id": sugg.id,
+            "finding_id": finding_id,
+            "dataset_id": dataset.id,
+            "analysis_run_id": run.id,
             "row_number": sugg.row_number,
             "column": sugg.target_column,
             "action_type": action_type_label,
+            "review_status": review_status,
             "original": sugg.original_value,
             "applied": sugg.original_value,
+            "rule_context_hash": rule_context_hash,
+            "notes": notes,
+            "reviewed_at": now_iso,
         }
     )
     run.corrected_cells_history = history
@@ -1745,8 +2535,8 @@ def set_anomaly_action(
 ) -> tuple[CorrectionSuggestion, str]:
     """
     Separated human-in-the-loop anomaly lifecycle actions:
-    - verify_keep -> verified (value unchanged, removed from pending)
-    - dismiss -> dismissed (false positive, value unchanged)
+    - verify_keep -> status='verified', review_status='verified_legitimate' (value unchanged, excluded from unresolved counts)
+    - dismiss -> status='dismissed', review_status='dismissed' (false positive suppressed, NOT verified valid)
     - propose_correction -> validated replacement -> correction_proposed
     - approve_correction -> explicit human approval -> approved
     """
@@ -1772,6 +2562,9 @@ def set_anomaly_action(
 
     evidence = dict(sugg.evidence or {})
     ref_vals = dict(evidence.get("reference_values") or {})
+    now_iso = datetime.now(timezone.utc).isoformat()
+    effective_rules = _get_effective_validation_rules(run, dataset, db)
+    ctx_hash = _col_validation_context_hash(effective_rules, str(sugg.target_column or ""))
 
     if action == "verify_keep":
         sugg.status = "verified"
@@ -1780,9 +2573,36 @@ def set_anomaly_action(
         sugg.strategy = "Verified legitimate value (original preserved)"
         evidence["requires_manual_review"] = False
         evidence["rule_applied"] = "Verified legitimate extreme by human review"
+        evidence["review_status"] = "verified_legitimate"
+        finding_id = _update_matching_anomaly_finding(
+            run=run, dataset=dataset, sugg=sugg, review_status="verified_legitimate", db=db, notes=notes
+        )
+        evidence["verification_metadata"] = {
+            "dataset_id": dataset.id,
+            "analysis_run_id": run.id,
+            "finding_id": finding_id,
+            "suggestion_id": sugg.id,
+            "row_number": sugg.row_number,
+            "column_name": sugg.target_column,
+            "original_value": sugg.original_value,
+            "decision": "verified_legitimate",
+            "notes": notes,
+            "rule_context_hash": ctx_hash,
+            "verified_at": now_iso,
+        }
         sugg.evidence = evidence
-        _upsert_anomaly_history_resolution(run, sugg, "anomaly_verified")
-        msg = f"Verified '{sugg.target_column}' (Row {sugg.row_number}) = {sugg.original_value} as legitimate."
+        _upsert_anomaly_history_resolution(
+            run=run,
+            dataset=dataset,
+            sugg=sugg,
+            action_type_label="anomaly_verified",
+            review_status="verified_legitimate",
+            finding_id=finding_id,
+            rule_context_hash=ctx_hash,
+            notes=notes,
+        )
+        audit_decision = "verified_legitimate"
+        msg = f"Verified '{sugg.target_column}' (Row {sugg.row_number}) = {sugg.original_value} as legitimate (verified_legitimate)."
 
     elif action == "dismiss":
         sugg.status = "dismissed"
@@ -1791,25 +2611,39 @@ def set_anomaly_action(
         sugg.strategy = "Dismissed false positive alert (original preserved)"
         evidence["requires_manual_review"] = False
         evidence["rule_applied"] = "Dismissed statistical alert as false positive"
+        evidence["review_status"] = "dismissed"
+        finding_id = _update_matching_anomaly_finding(
+            run=run, dataset=dataset, sugg=sugg, review_status="dismissed", db=db, notes=notes
+        )
+        evidence["verification_metadata"] = {
+            "dataset_id": dataset.id,
+            "analysis_run_id": run.id,
+            "finding_id": finding_id,
+            "suggestion_id": sugg.id,
+            "row_number": sugg.row_number,
+            "column_name": sugg.target_column,
+            "original_value": sugg.original_value,
+            "decision": "dismissed",
+            "notes": notes,
+            "rule_context_hash": ctx_hash,
+            "dismissed_at": now_iso,
+        }
         sugg.evidence = evidence
-        _upsert_anomaly_history_resolution(run, sugg, "anomaly_dismissed")
+        _upsert_anomaly_history_resolution(
+            run=run,
+            dataset=dataset,
+            sugg=sugg,
+            action_type_label="anomaly_dismissed",
+            review_status="dismissed",
+            finding_id=finding_id,
+            rule_context_hash=ctx_hash,
+            notes=notes,
+        )
+        audit_decision = "dismissed"
         msg = f"Dismissed anomaly alert for '{sugg.target_column}' (Row {sugg.row_number})."
 
     elif action == "propose_correction":
         df = _resolve_run_dataframe(run, dataset, db)
-        approved_db_rules = (
-            db.query(DatasetValidationRule)
-            .filter(
-                DatasetValidationRule.dataset_id == dataset.id,
-                DatasetValidationRule.status == "approved",
-            )
-            .all()
-        )
-        compiled_db = compile_approved_validation_rules(approved_db_rules)
-        effective_rules = _merge_validation_rules(
-            (run.summary_report or {}).get("invalid_overview", {}).get("rule_config_used") or {},
-            compiled_db,
-        )
         _, formatted_val, val_meta = _validate_anomaly_replacement_value(
             df=df,
             col_name=str(sugg.target_column),
@@ -1825,13 +2659,18 @@ def set_anomaly_action(
         evidence["reference_values"] = ref_vals
         evidence["rule_applied"] = "Human-entered replacement validated against column dtype & dataset rules"
         evidence["requires_manual_review"] = True
+        evidence["review_status"] = "correction_proposed"
         evidence["explanation"] = (
             f"User proposed replacing {sugg.target_column}={sugg.original_value} with {formatted_val} "
             f"(validated against numerical column type and active validation rules). Explicit approval is required before applying."
         )
+        _update_matching_anomaly_finding(
+            run=run, dataset=dataset, sugg=sugg, review_status="correction_proposed", db=db, notes=notes
+        )
         sugg.explanation = evidence["explanation"]
         sugg.evidence = {**evidence, "proposal_validation": val_meta}
         _remove_anomaly_history_resolution(run, sugg)
+        audit_decision = "correction_proposed"
         msg = f"Proposed replacement '{formatted_val}' for '{sugg.target_column}' (Row {sugg.row_number}). Approve to apply."
 
     elif action == "approve_correction":
@@ -1842,6 +2681,12 @@ def set_anomaly_action(
             )
         sugg.status = "approved"
         sugg.strategy = f"Approved anomaly correction ({sugg.original_value} -> {sugg.proposed_value}); ready to apply"
+        evidence["review_status"] = "approved"
+        sugg.evidence = evidence
+        _update_matching_anomaly_finding(
+            run=run, dataset=dataset, sugg=sugg, review_status="approved", db=db, notes=notes
+        )
+        audit_decision = "approved"
         msg = f"Approved replacement '{sugg.proposed_value}' for '{sugg.target_column}' (Row {sugg.row_number})."
 
     else:
@@ -1850,12 +2695,38 @@ def set_anomaly_action(
             detail=f"Unsupported anomaly action '{action}'.",
         )
 
+    # Flush pending status update so SQL count reflects verified/dismissed transitions even with autoflush=False
+    db.flush()
+
+    # Update live unresolved counts & summary breakdown on the AnalysisRun without touching cell data
+    unresolved_anom_cnt = (
+        db.query(CorrectionSuggestion)
+        .filter(
+            CorrectionSuggestion.analysis_run_id == run.id,
+            CorrectionSuggestion.issue_category == "statistical_anomaly",
+            CorrectionSuggestion.status.in_(["pending", "correction_proposed", "approved"]),
+        )
+        .count()
+    )
+    non_anom_findings_cnt = (
+        db.query(AgentFinding)
+        .filter(
+            AgentFinding.analysis_run_id == run.id,
+            AgentFinding.agent_name != "anomaly",
+        )
+        .count()
+    )
+    run.total_issues = int(non_anom_findings_cnt + unresolved_anom_cnt)
+    sr = dict(run.summary_report or {})
+    sr["total_issues"] = run.total_issues
+    run.summary_report = sr
+
     db.add(
         CorrectionDecision(
             suggestion_id=sugg.id,
             analysis_run_id=run.id,
             user_id=current_user.id,
-            decision=sugg.status,
+            decision=audit_decision,
             notes=notes or msg,
         )
     )
@@ -2129,7 +3000,11 @@ def _validate_invalid_replacement_value(
     sem_type = classifications.get(col_name, {}).get("semantic_type", "Categorical")
     coerced_val: Any = val_str
 
-    if sem_type == "Numerical" or any(h in col_name.lower() for h in ("age", "salary", "qty", "quantity", "price", "amount", "discount", "pct")):
+    if sem_type == "Numerical" or (
+        sem_type == "Categorical"
+        and not classifications.get(col_name, {}).get("is_ambiguous")
+        and any(h in col_name.lower() for h in ("age", "salary", "qty", "quantity", "price", "amount", "discount", "pct"))
+    ):
         cleaned_num_s = val_str.replace(",", "").lstrip("$€£₹")
         try:
             parsed_num = float(cleaned_num_s)
@@ -2245,7 +3120,9 @@ def set_invalid_value_action(
 
     if action in ("replace_value", "propose_correction"):
         next_val = (custom_value or "").strip() or (
-            sugg.proposed_value if sugg.action_type == "replace_value" else ""
+            sugg.proposed_value
+            if sugg.action_type in ("replace_value", "manual_review")
+            else str(ref_vals.get("suggested_candidate") or "").strip()
         )
         if not next_val or "Manual review" in next_val or next_val == "[Set to Missing]":
             raise HTTPException(
@@ -2497,7 +3374,11 @@ def _merge_validation_rules(
 def get_dataset_columns_profile(dataset: Dataset) -> Dict[str, Any]:
     """Return dynamic column schemas and semantic classifications for a dataset."""
     file_path = resolve_safe_file_path(dataset.stored_filename)
-    df = read_full_dataset_from_disk(file_path, dataset.file_type)
+    df = read_full_dataset_from_disk(
+        file_path,
+        dataset.file_type,
+        delimiter=getattr(dataset, "csv_delimiter", None),
+    )
     return {
         "dataset_id": dataset.id,
         "filename": dataset.filename,

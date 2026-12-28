@@ -64,6 +64,7 @@ from app.services.text_preprocessing import (
 from app.utils.validators import (
     BINARY_SIGNATURES,
     DatasetValidationError,
+    inspect_csv_structure,
     sanitize_display_filename,
     validate_csv_structure,
     validate_file_size,
@@ -1826,10 +1827,26 @@ def _classify_audio_zip(
         available_audio_paths=audio_entries,
     )
     matched_count = int(col_detect.get("sample_matched_audio", 0))
+    missing_count = int(col_detect.get("missing_audio_count", 0))
+    missing_refs = list(col_detect.get("missing_audio_refs") or [])
+    full_meta_sampled = len(rows) < 200
+    unmatched_files = list(col_detect.get("unmatched_audio_files") or []) if full_meta_sampled else []
+    unmatched_count = int(col_detect.get("unmatched_audio_count", 0)) if full_meta_sampled else 0
     aud_col = col_detect.get("audio_column")
     txt_col = col_detect.get("transcript_column")
     lbl_col = col_detect.get("label_column")
     mm_info = _analyze_audio_metadata_multimodality(cols, rows, aud_col)
+
+    alignment_notes: List[str] = []
+    if missing_count > 0:
+        sample_miss = ", ".join(missing_refs[:5])
+        more_miss = f" (+{missing_count - 5} more)" if missing_count > 5 else ""
+        alignment_notes.append(f"{missing_count} referenced audio file(s) missing: {sample_miss}{more_miss}")
+    if unmatched_count > 0:
+        sample_unm = ", ".join(unmatched_files[:5])
+        more_unm = f" (+{unmatched_count - 5} more)" if unmatched_count > 5 else ""
+        alignment_notes.append(f"{unmatched_count} uploaded audio file(s) unmatched in metadata: {sample_unm}{more_unm}")
+    alignment_note = f" Validation warning: {'; '.join(alignment_notes)}." if alignment_notes else ""
 
     preview_rows = [
         {k: (None if v is None else str(v)[:140]) for k, v in r.items()}
@@ -1851,7 +1868,7 @@ def _classify_audio_zip(
                 classification_reason=(
                     f"Multimodal audio dataset detected: {len(audio_entries)} audio file(s){folder_note} paired with "
                     f"'{primary_meta}' ({matched_count}/{min(len(rows), 200)} sampled rows matched via '{aud_col}') "
-                    f"and {mm_info['summary']}."
+                    f"and {mm_info['summary']}.{alignment_note}"
                 ),
                 supported_types=["multimodal", "audio"],
                 recommended_audio_column=aud_col,
@@ -1866,6 +1883,11 @@ def _classify_audio_zip(
                     "metadata_file": primary_meta,
                     "metadata_rows_sampled": len(rows),
                     "sample_matched_audio": matched_count,
+                    "matched_audio_count": matched_count,
+                    "missing_audio_count": missing_count,
+                    "missing_audio_files": missing_refs,
+                    "unmatched_audio_count": unmatched_count,
+                    "unmatched_audio_files": unmatched_files,
                     "transcript_columns": mm_info["transcript_cols"],
                     "speaker_columns": mm_info["speaker_cols"],
                     "technical_columns": mm_info["technical_cols"],
@@ -1891,7 +1913,7 @@ def _classify_audio_zip(
             classification_reason=(
                 f"Audio dataset detected: {len(audio_entries)} audio file(s){folder_note} indexed by "
                 f"'{primary_meta}' ({matched_count}/{min(len(rows), 200)} sampled rows matched via '{aud_col}') "
-                f"with technical references only.{tech_note}"
+                f"with technical references only.{tech_note}{alignment_note}"
             ),
             supported_types=["audio", "multimodal"],
             recommended_audio_column=aud_col,
@@ -1903,6 +1925,11 @@ def _classify_audio_zip(
                 "metadata_file": primary_meta,
                 "metadata_rows_sampled": len(rows),
                 "sample_matched_audio": matched_count,
+                "matched_audio_count": matched_count,
+                "missing_audio_count": missing_count,
+                "missing_audio_files": missing_refs,
+                "unmatched_audio_count": unmatched_count,
+                "unmatched_audio_files": unmatched_files,
                 "technical_columns": mm_info["technical_cols"],
                 "formats": sorted(formats_seen),
                 "nested_folders": nested_folders[:15],
@@ -1921,7 +1948,7 @@ def _classify_audio_zip(
             is_mixed=True,
             classification_reason=(
                 f"Archive contains {len(audio_entries)} audio file(s) and '{primary_meta}', "
-                f"but sampled rows in '{aud_col}' did not directly match audio paths. "
+                f"but sampled rows in '{aud_col}' did not directly match audio paths.{alignment_note} "
                 "Confirm Multimodal or Audio-only manually."
             ),
             supported_types=["multimodal", "audio"],
@@ -1934,6 +1961,11 @@ def _classify_audio_zip(
                 "metadata_file": primary_meta,
                 "metadata_rows_sampled": len(rows),
                 "sample_matched_audio": matched_count,
+                "matched_audio_count": matched_count,
+                "missing_audio_count": missing_count,
+                "missing_audio_files": missing_refs,
+                "unmatched_audio_count": unmatched_count,
+                "unmatched_audio_files": unmatched_files,
                 "formats": sorted(formats_seen),
             },
             sample_preview=preview_rows or sample_audio_rows,
@@ -1949,7 +1981,7 @@ def _classify_audio_zip(
         is_mixed=True,
         classification_reason=(
             f"Archive contains both {len(audio_entries)} audio file(s) and metadata '{primary_meta}' without an obvious "
-            "audio reference column. Please select Multimodal or Audio-only manually."
+            f"audio reference column ({unmatched_count} audio file(s) unreferenced). Please select Multimodal or Audio-only manually."
         ),
         supported_types=["multimodal", "audio"],
         recommended_audio_column=cols[0] if cols else None,
@@ -1961,6 +1993,11 @@ def _classify_audio_zip(
             "metadata_file": primary_meta,
             "metadata_rows_sampled": len(rows),
             "sample_matched_audio": 0,
+            "matched_audio_count": 0,
+            "missing_audio_count": missing_count,
+            "missing_audio_files": missing_refs,
+            "unmatched_audio_count": unmatched_count,
+            "unmatched_audio_files": unmatched_files,
             "formats": sorted(formats_seen),
         },
         sample_preview=preview_rows or sample_audio_rows,
@@ -2270,6 +2307,7 @@ def _classify_zip_or_bundle(display_name: str, ext: str, content: bytes) -> Data
 def classify_dataset_bytes(
     raw_filename: Optional[str],
     content: bytes,
+    explicit_delimiter: Optional[str] = None,
 ) -> DatasetClassificationResult:
     """Validate and intelligently classify an uploaded dataset from bytes without modifying bytes."""
     total_t0 = time.perf_counter()
@@ -2566,17 +2604,48 @@ def classify_dataset_bytes(
             ],
         )
 
-    # CSV: inspect headers + sampled values deeply (supports both Tabular and Text)
-    encoding = validate_csv_structure(content)
+    # CSV: detect delimiter across multiple sample rows & inspect headers + values (Tabular & Text)
+    encoding, delim_det = inspect_csv_structure(content, explicit_delimiter=explicit_delimiter)
+    eff_delim = delim_det.delimiter
+    delim_signals: Dict[str, Any] = {
+        "csv_delimiter": eff_delim,
+        "csv_delimiter_label": delim_det.delimiter_label,
+        "delimiter_ambiguous": bool(delim_det.is_ambiguous),
+        "delimiter_source": delim_det.source,
+        "delimiter_reason": delim_det.reason,
+        "delimiter_candidates": list(delim_det.candidates or []),
+    }
     try:
-        df = pd.read_csv(io.BytesIO(content), encoding=encoding, nrows=200, on_bad_lines="error")
+        df = pd.read_csv(
+            io.BytesIO(content),
+            encoding=encoding,
+            sep=eff_delim,
+            quotechar='"',
+            doublequote=True,
+            nrows=200,
+            on_bad_lines="error",
+        )
         cols = [str(c) for c in df.columns]
         rows = df.where(pd.notna(df), None).to_dict(orient="records")
     except Exception:
         decoded = content[:1048576].decode(encoding, errors="replace")
-        reader = csv.DictReader(io.StringIO(decoded, newline=""))
+        reader = csv.DictReader(
+            io.StringIO(decoded, newline=""),
+            delimiter=eff_delim,
+            quotechar='"',
+            doublequote=True,
+        )
         cols = [c for c in (reader.fieldnames or []) if c]
         rows = [row for _, row in zip(range(200), reader)]
+
+    def _with_delim_signals(res_obj: DatasetClassificationResult) -> DatasetClassificationResult:
+        merged_sigs = {**(res_obj.signals or {}), **delim_signals}
+        res_obj.signals = merged_sigs
+        if delim_det.is_ambiguous and not explicit_delimiter:
+            res_obj.classification_reason = (
+                f"{delim_det.reason} ({res_obj.classification_reason})"
+            )
+        return res_obj
 
     audio_url_cls = _classify_url_audio_dataset(
         display_name=display_name,
@@ -2593,7 +2662,7 @@ def classify_dataset_bytes(
             audio_url_cls.detected_type,
             audio_url_cls.recommended_audio_column,
         )
-        return audio_url_cls
+        return _with_delim_signals(audio_url_cls)
 
     url_cls = _classify_url_image_dataset(
         display_name=display_name,
@@ -2610,7 +2679,7 @@ def classify_dataset_bytes(
             url_cls.detected_type,
             url_cls.recommended_image_column,
         )
-        return url_cls
+        return _with_delim_signals(url_cls)
 
     conv_cls = _classify_conversational_dataset(
         display_name=display_name,
@@ -2626,7 +2695,7 @@ def classify_dataset_bytes(
             display_name,
             conv_cls.recommended_text_column,
         )
-        return conv_cls
+        return _with_delim_signals(conv_cls)
 
     verdict = _classify_dataframe_columns(cols, rows, file_type="csv")
     logger.info(
@@ -2637,22 +2706,24 @@ def classify_dataset_bytes(
         verdict["detected_type"],
         (time.perf_counter() - total_t0) * 1000.0,
     )
-    return DatasetClassificationResult(
-        filename=display_name,
-        file_type="csv",
-        file_size=len(content),
-        detected_type=verdict["detected_type"],
-        confidence=verdict["confidence"],
-        is_ambiguous=verdict["is_ambiguous"],
-        is_mixed=verdict["is_mixed"],
-        classification_reason=verdict["classification_reason"],
-        supported_types=["tabular", "text", "conversational"] if len(cols) >= 2 else ["tabular", "text"],
-        recommended_text_column=verdict["recommended_text_column"],
-        recommended_label_column=verdict["recommended_label_column"],
-        available_columns=cols,
-        signals=verdict["signals"],
-        sample_preview=[
-            {k: (None if v is None else str(v)[:180]) for k, v in r.items()}
-            for r in rows[:8]
-        ],
+    return _with_delim_signals(
+        DatasetClassificationResult(
+            filename=display_name,
+            file_type="csv",
+            file_size=len(content),
+            detected_type=verdict["detected_type"],
+            confidence=verdict["confidence"],
+            is_ambiguous=verdict["is_ambiguous"],
+            is_mixed=verdict["is_mixed"],
+            classification_reason=verdict["classification_reason"],
+            supported_types=["tabular", "text", "conversational"] if len(cols) >= 2 else ["tabular", "text"],
+            recommended_text_column=verdict["recommended_text_column"],
+            recommended_label_column=verdict["recommended_label_column"],
+            available_columns=cols,
+            signals=verdict["signals"],
+            sample_preview=[
+                {k: (None if v is None else str(v)[:180]) for k, v in r.items()}
+                for r in rows[:8]
+            ],
+        )
     )

@@ -82,6 +82,7 @@ _VALIDITY_TYPES = {
     "abnormal_low_volume",
     "abnormal_high_volume",
     "high_background_noise",
+    "low_signal_clarity",
     "distortion_detected",
     "too_short_audio",
     "too_long_audio",

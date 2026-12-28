@@ -86,6 +86,7 @@ _VALIDITY_TYPES = {
     "extremely_small_image",
     "overexposed_image",
     "underexposed_image",
+    "low_contrast_image",
     "unusual_aspect_ratio",
     "noisy_image",
     "invalid_label",

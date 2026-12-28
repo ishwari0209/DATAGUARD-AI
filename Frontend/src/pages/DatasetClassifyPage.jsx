@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -21,6 +21,7 @@ import { PageTransition } from '../components/common/MotionPrimitives';
 import {
   confirmDatasetClassification,
   getClassificationStatus,
+  previewCsvDelimiter,
   retryDatasetClassification,
 } from '../services/datasetService';
 import { extractApiError } from '../services/api';
@@ -66,6 +67,13 @@ const PIPELINE_CATALOG = {
   },
 };
 
+const CSV_DELIMITER_OPTIONS = [
+  { value: ',', label: 'Comma (,)' },
+  { value: ';', label: 'Semicolon (;)' },
+  { value: '\t', label: 'Tab (\\t)' },
+  { value: '|', label: 'Pipe (|)' },
+];
+
 export default function DatasetClassifyPage() {
   const { pendingId } = useParams();
   const location = useLocation();
@@ -89,15 +97,28 @@ export default function DatasetClassifyPage() {
   const [selectedTurnColumn, setSelectedTurnColumn] = useState('');
   const [selectedSpeakerColumn, setSelectedSpeakerColumn] = useState('');
   const [selectedTimestampColumn, setSelectedTimestampColumn] = useState('');
+  const [selectedDelimiter, setSelectedDelimiter] = useState('');
+  const [updatingDelimiter, setUpdatingDelimiter] = useState(false);
   const [datasetName, setDatasetName] = useState('');
+  const manualDelimiterOverrideRef = useRef(false);
 
   const syncSelectionFromClassification = (data) => {
     if (!data) return;
     setDatasetName((prev) => prev || data.filename || '');
+    const isAmbiguousDelim = Boolean(data.delimiter_ambiguous);
+    if (isAmbiguousDelim) {
+      setSelectedDelimiter('');
+    } else if (data.csv_delimiter) {
+      setSelectedDelimiter(data.csv_delimiter);
+    } else {
+      setSelectedDelimiter('');
+    }
     if (['tabular', 'text', 'image', 'audio', 'multimodal', 'conversational'].includes(data.detected_type)) {
       setSelectedType(data.detected_type);
     } else if (data.supported_types?.length === 1) {
       setSelectedType(data.supported_types[0]);
+    } else {
+      setSelectedType('');
     }
     const convSchema = data.signals?.conversation_schema || {};
     setSelectedImageColumn(data.recommended_image_column || '');
@@ -121,7 +142,7 @@ export default function DatasetClassifyPage() {
     const pollStatus = async () => {
       try {
         const data = await getClassificationStatus(pendingId);
-        if (!active) return;
+        if (!active || manualDelimiterOverrideRef.current) return;
         setClassification(data);
         setLoading(false);
 
@@ -172,9 +193,37 @@ export default function DatasetClassifyPage() {
     }
   };
 
+  const handleDelimiterChange = async (newDelimiter) => {
+    setSelectedDelimiter(newDelimiter);
+    if (!newDelimiter || updatingDelimiter) return;
+    manualDelimiterOverrideRef.current = true;
+    try {
+      setUpdatingDelimiter(true);
+      setError('');
+      const updated = await previewCsvDelimiter(pendingId, newDelimiter);
+      setClassification(updated);
+      syncSelectionFromClassification(updated);
+      setSelectedDelimiter(updated.csv_delimiter || newDelimiter);
+      toast.info(
+        `Preview updated with ${updated.csv_delimiter_label || newDelimiter} (${(updated.available_columns || []).length} columns).`,
+        'Delimiter Updated'
+      );
+    } catch (err) {
+      const msg = extractApiError(err, 'Failed to parse CSV with selected delimiter.');
+      setError(msg);
+      toast.error(msg, 'Delimiter Preview Failed');
+    } finally {
+      setUpdatingDelimiter(false);
+    }
+  };
+
   const handleConfirm = async () => {
     if (!selectedType) {
       setError('Please choose a dataset pipeline before proceeding.');
+      return;
+    }
+    if (classification?.delimiter_ambiguous && !selectedDelimiter) {
+      setError('CSV delimiter detection was ambiguous. Please select a delimiter before confirming.');
       return;
     }
     try {
@@ -182,6 +231,7 @@ export default function DatasetClassifyPage() {
       setError('');
       const res = await confirmDatasetClassification(pendingId, {
         confirmed_type: selectedType,
+        selected_delimiter: isCsvUpload ? selectedDelimiter || undefined : undefined,
         selected_image_column:
           selectedType === 'multimodal' || selectedType === 'image'
             ? selectedImageColumn || undefined
@@ -302,6 +352,8 @@ export default function DatasetClassifyPage() {
   const sampleRows = classification.sample_preview || [];
   const sampleCols = sampleRows.length > 0 ? Object.keys(sampleRows[0]) : availableCols;
   const isFailed = classification.status === 'failed';
+  const isCsvUpload = (classification.file_type || '').toLowerCase() === 'csv';
+  const isDelimiterAmbiguous = Boolean(classification.delimiter_ambiguous);
   const concreteDetectedType =
     classification.detected_type && PIPELINE_CATALOG[classification.detected_type]
       ? classification.detected_type
@@ -333,7 +385,7 @@ export default function DatasetClassifyPage() {
           </div>
           <button
             type="button"
-            disabled={confirming || !selectedType}
+            disabled={confirming || updatingDelimiter || !selectedType || (isDelimiterAmbiguous && !selectedDelimiter)}
             onClick={handleConfirm}
             className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#101828] px-5 py-3 text-sm font-semibold text-white shadow-sm hover:bg-[#1D2939] disabled:opacity-50"
           >
@@ -382,6 +434,61 @@ export default function DatasetClassifyPage() {
           </div>
         )}
 
+        {isDelimiterAmbiguous && (
+          <div
+            data-testid="ambiguous-delimiter-banner"
+            className="flex items-start gap-2.5 rounded-2xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-900"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+            <div>
+              <p className="font-bold">CSV delimiter detection is ambiguous</p>
+              <p className="mt-0.5">
+                Multiple candidate delimiters could separate columns in this file. Please choose the exact delimiter in the Dataset card to re-preview columns and confirm before running agents.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {(classification.signals?.missing_audio_count > 0 ||
+          classification.signals?.unmatched_audio_count > 0 ||
+          (classification.signals?.metadata_file &&
+            classification.signals?.audio_count > 0 &&
+            classification.signals?.sample_matched_audio === 0)) && (
+          <div
+            data-testid="audio-alignment-warning"
+            className="flex items-start gap-2.5 rounded-2xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-900"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+            <div className="space-y-1">
+              <p className="font-bold">Audio &amp; Metadata Alignment Validation Warning</p>
+              {classification.signals?.missing_audio_count > 0 && (
+                <p>
+                  Missing referenced audio file(s) ({classification.signals.missing_audio_count}):{' '}
+                  <span className="font-mono">
+                    {(classification.signals.missing_audio_files || []).join(', ')}
+                  </span>
+                </p>
+              )}
+              {classification.signals?.unmatched_audio_count > 0 && (
+                <p>
+                  Unmatched uploaded audio file(s) ({classification.signals.unmatched_audio_count}):{' '}
+                  <span className="font-mono">
+                    {(classification.signals.unmatched_audio_files || []).join(', ')}
+                  </span>
+                </p>
+              )}
+              {classification.signals?.metadata_file &&
+                classification.signals?.audio_count > 0 &&
+                classification.signals?.sample_matched_audio === 0 && (
+                  <p>
+                    No audio files matched metadata file{' '}
+                    <strong className="font-mono">{classification.signals.metadata_file}</strong>. Verify the Audio Reference Column or uploaded filenames before confirming.
+                  </p>
+                )}
+            </div>
+          </div>
+        )}
+
         {/* Classification Summary Card */}
         <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-6 shadow-card space-y-5">
           <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
@@ -395,8 +502,44 @@ export default function DatasetClassifyPage() {
               />
               <p className="mt-1 text-[11px] text-ink-subtle uppercase">
                 {classification.file_type} &bull; {formatBytes(classification.file_size)}
+                {classification.csv_delimiter_label && !isDelimiterAmbiguous
+                  ? ` • ${classification.csv_delimiter_label}`
+                  : ''}
                 {classification.duration_ms ? ` • ${Math.round(classification.duration_ms)} ms` : ''}
               </p>
+              {isCsvUpload && (
+                <div className="mt-2.5" data-testid="csv-delimiter-control">
+                  <label
+                    htmlFor="csv-delimiter-select"
+                    className="block text-[10px] font-semibold uppercase text-ink-subtle mb-1"
+                  >
+                    {isDelimiterAmbiguous ? 'Select CSV Delimiter (Required)' : 'Detected Delimiter'}
+                  </label>
+                  <select
+                    id="csv-delimiter-select"
+                    aria-label="CSV Delimiter"
+                    value={selectedDelimiter}
+                    disabled={updatingDelimiter}
+                    onChange={(e) => handleDelimiterChange(e.target.value)}
+                    className={`h-8 w-full rounded-lg border px-2.5 text-xs font-semibold text-[#101828] focus:border-brand-400 focus:outline-none ${
+                      isDelimiterAmbiguous && !selectedDelimiter
+                        ? 'border-amber-400 bg-amber-50'
+                        : 'border-sky-200 bg-white'
+                    }`}
+                  >
+                    {!selectedDelimiter && (
+                      <option value="">
+                        {isDelimiterAmbiguous ? 'Choose delimiter...' : 'Select delimiter...'}
+                      </option>
+                    )}
+                    {CSV_DELIMITER_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
             </div>
 
             <div className="rounded-xl border border-sky-100 bg-[#F7FBFF] p-4">
@@ -582,21 +725,54 @@ export default function DatasetClassifyPage() {
           </div>
         )}
 
-        {/* Column Selection for Text or Multimodal Selection */}
-        {(selectedType === 'text' || selectedType === 'multimodal') &&
+        {/* Column Selection for Text, Audio + Metadata, or Multimodal Selection */}
+        {(selectedType === 'text' ||
+          selectedType === 'multimodal' ||
+          (selectedType === 'audio' && availableCols.length > 0)) &&
           availableCols.length > 0 &&
           classification.file_type !== 'txt' && (
             <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-6 shadow-card">
               <h2 className="text-sm font-bold text-[#101828]">
-                {selectedType === 'multimodal'
+                {selectedType === 'audio'
+                  ? 'Select Audio Reference Column'
+                  : selectedType === 'multimodal' &&
+                    (classification.signals?.audio_count !== undefined || selectedAudioColumn) &&
+                    !selectedImageColumn
+                  ? 'Select Audio Path, Optional Transcript & Label Columns'
+                  : selectedType === 'multimodal'
                   ? 'Select Image Path, Optional Text & Label Columns'
                   : 'Select Primary Text Column & Optional Label Column'}
               </h2>
               <p className="mt-0.5 text-xs text-ink-muted">
-                Choose which fields hold the image path references, text records, or category labels.
+                Choose which fields hold the media path references, text/transcript records, or category labels.
               </p>
               <div className={`mt-4 grid grid-cols-1 gap-4 ${selectedType === 'multimodal' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'}`}>
-                {selectedType === 'multimodal' && (
+                {(selectedType === 'audio' ||
+                  (selectedType === 'multimodal' &&
+                    (classification.signals?.audio_count !== undefined || selectedAudioColumn) &&
+                    !selectedImageColumn)) && (
+                  <div>
+                    <label className="mb-1.5 block text-xs font-semibold text-[#101828]">
+                      Audio Reference Column
+                    </label>
+                    <select
+                      value={selectedAudioColumn}
+                      onChange={(e) => setSelectedAudioColumn(e.target.value)}
+                      className="h-10 w-full rounded-xl border border-sky-200 bg-[#F5FAFF] px-3 text-sm text-[#101828] focus:border-brand-400 focus:outline-none"
+                    >
+                      {availableCols.map((col) => (
+                        <option key={col} value={col}>
+                          {col}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+                {selectedType === 'multimodal' &&
+                  !(
+                    (classification.signals?.audio_count !== undefined || selectedAudioColumn) &&
+                    !selectedImageColumn
+                  ) && (
                   <div>
                     <label className="mb-1.5 block text-xs font-semibold text-[#101828]">
                       Image Reference Column
@@ -614,25 +790,27 @@ export default function DatasetClassifyPage() {
                     </select>
                   </div>
                 )}
-                <div>
-                  <label className="mb-1.5 block text-xs font-semibold text-[#101828]">
-                    {selectedType === 'multimodal' ? 'Optional Text Column' : 'Primary Text Column'}
-                  </label>
-                  <select
-                    value={selectedTextColumn}
-                    onChange={(e) => setSelectedTextColumn(e.target.value)}
-                    className="h-10 w-full rounded-xl border border-sky-200 bg-[#F5FAFF] px-3 text-sm text-[#101828] focus:border-brand-400 focus:outline-none"
-                  >
-                    {selectedType === 'multimodal' && <option value="">None (no text column)</option>}
-                    {availableCols
-                      .filter((col) => col !== selectedImageColumn)
-                      .map((col) => (
-                        <option key={col} value={col}>
-                          {col}
-                        </option>
-                      ))}
-                  </select>
-                </div>
+                {selectedType !== 'audio' && (
+                  <div>
+                    <label className="mb-1.5 block text-xs font-semibold text-[#101828]">
+                      {selectedType === 'multimodal' ? 'Optional Text Column' : 'Primary Text Column'}
+                    </label>
+                    <select
+                      value={selectedTextColumn}
+                      onChange={(e) => setSelectedTextColumn(e.target.value)}
+                      className="h-10 w-full rounded-xl border border-sky-200 bg-[#F5FAFF] px-3 text-sm text-[#101828] focus:border-brand-400 focus:outline-none"
+                    >
+                      {selectedType === 'multimodal' && <option value="">None (no text column)</option>}
+                      {availableCols
+                        .filter((col) => col !== selectedImageColumn && col !== selectedAudioColumn)
+                        .map((col) => (
+                          <option key={col} value={col}>
+                            {col}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                )}
                 <div>
                   <label className="mb-1.5 block text-xs font-semibold text-[#101828]">
                     Optional Label / Category Column
@@ -644,7 +822,12 @@ export default function DatasetClassifyPage() {
                   >
                     <option value="">None (no label column)</option>
                     {availableCols
-                      .filter((col) => col !== selectedTextColumn && col !== selectedImageColumn)
+                      .filter(
+                        (col) =>
+                          col !== selectedTextColumn &&
+                          col !== selectedImageColumn &&
+                          col !== selectedAudioColumn
+                      )
                       .map((col) => (
                         <option key={col} value={col}>
                           {col}

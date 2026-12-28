@@ -5,12 +5,17 @@ export async function uploadBenchmark({
   description = '',
   corruptedFile,
   cleanFile = null,
+  cleanedFile = null,
   annotationsJson = '',
+  datasetTypeHint = '',
 }) {
   const formData = new FormData();
   formData.append('corrupted_file', corruptedFile);
   if (cleanFile) {
     formData.append('clean_file', cleanFile);
+  }
+  if (cleanedFile) {
+    formData.append('cleaned_file', cleanedFile);
   }
   if (name) {
     formData.append('name', name);
@@ -21,6 +26,9 @@ export async function uploadBenchmark({
   if (annotationsJson && annotationsJson.trim()) {
     formData.append('annotations_json', annotationsJson.trim());
   }
+  if (datasetTypeHint && datasetTypeHint.trim()) {
+    formData.append('dataset_type_hint', datasetTypeHint.trim());
+  }
 
   const response = await api.post('/evaluation/benchmark/upload', formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
@@ -30,6 +38,13 @@ export async function uploadBenchmark({
 
 export async function listBenchmarks() {
   const response = await api.get('/evaluation/benchmarks');
+  return response.data;
+}
+
+export async function listCompletedRuns(datasetType = null) {
+  const response = await api.get('/evaluation/completed-runs', {
+    params: datasetType ? { dataset_type: datasetType } : {},
+  });
   return response.data;
 }
 
@@ -50,6 +65,11 @@ export async function listEvaluationHistory() {
 
 export async function getEvaluationRun(evaluationId) {
   const response = await api.get(`/evaluation/${evaluationId}`);
+  return response.data;
+}
+
+export async function getEvaluationStatus(evaluationId) {
+  const response = await api.get(`/evaluation/${evaluationId}/status`);
   return response.data;
 }
 

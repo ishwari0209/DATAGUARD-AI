@@ -227,6 +227,9 @@ class ImageFormatAgent:
                                 "dominant_dimensions": dominant_dim,
                                 "target_width": dw,
                                 "target_height": dh,
+                                "width": rec.width,
+                                "height": rec.height,
+                                "aspect_strategy_default": "pad",
                                 "dominant_ratio": round(dom_dim_count / n_readable, 3),
                             },
                         }

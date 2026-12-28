@@ -6,6 +6,7 @@ import DatasetClassifyPage from '../DatasetClassifyPage';
 const mockGetStatus = vi.fn();
 const mockConfirm = vi.fn();
 const mockRetry = vi.fn();
+const mockPreviewDelimiter = vi.fn();
 
 vi.mock('../../components/layout/DashboardLayout', () => ({
   default: ({ children }) => <div data-testid="dashboard-layout">{children}</div>,
@@ -23,6 +24,7 @@ vi.mock('../../services/datasetService', () => ({
   getClassificationStatus: (...args) => mockGetStatus(...args),
   confirmDatasetClassification: (...args) => mockConfirm(...args),
   retryDatasetClassification: (...args) => mockRetry(...args),
+  previewCsvDelimiter: (...args) => mockPreviewDelimiter(...args),
 }));
 
 const CANDIDATE_PIPELINES = {
@@ -287,5 +289,189 @@ describe('DatasetClassifyPage conversational pipeline display', () => {
     expect(screen.queryByText('Text Data Quality Pipeline')).not.toBeInTheDocument();
     expect(screen.getByText('Conversation Structure Agent')).toBeInTheDocument();
     expect(screen.getByText(/Configure Conversational Schema Mapping/i)).toBeInTheDocument();
+  });
+});
+
+describe('DatasetClassifyPage CSV delimiter detection & manual selection', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('displays detected semicolon delimiter and passes selected delimiter on confirm', async () => {
+    mockGetStatus.mockResolvedValue({
+      ...makeClassification({
+        detectedType: 'tabular',
+        supportedTypes: ['tabular', 'text'],
+        filename: 'bank-full.csv',
+        fileType: 'csv',
+      }),
+      csv_delimiter: ';',
+      csv_delimiter_label: 'Semicolon (;)',
+      delimiter_ambiguous: false,
+      delimiter_candidates: [';', ','],
+      available_columns: ['age', 'job', 'marital', 'education', 'y'],
+    });
+    mockConfirm.mockResolvedValue({
+      confirmed_type: 'tabular',
+      selected_agents: ['missing_value'],
+      preview_path: '/datasets/1',
+    });
+
+    renderClassifyPage();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('csv-delimiter-control')).toBeInTheDocument();
+    });
+    expect(screen.getAllByText(/Semicolon \(;\)/i).length).toBeGreaterThanOrEqual(1);
+    const select = screen.getByLabelText('CSV Delimiter');
+    expect(select.value).toBe(';');
+
+    fireEvent.click(screen.getByRole('button', { name: /Confirm & Preview Dataset/i }));
+    await waitFor(() => {
+      expect(mockConfirm).toHaveBeenCalledWith(
+        'pend-123',
+        expect.objectContaining({
+          confirmed_type: 'tabular',
+          selected_delimiter: ';',
+        })
+      );
+    });
+  });
+
+  it('shows ambiguous delimiter prompt, disables confirm until chosen, and re-previews on manual selection', async () => {
+    mockGetStatus.mockResolvedValue({
+      ...makeClassification({
+        detectedType: 'tabular',
+        supportedTypes: ['tabular', 'text'],
+        filename: 'ambiguous.csv',
+        fileType: 'csv',
+      }),
+      csv_delimiter: ';',
+      csv_delimiter_label: 'Semicolon (;)',
+      delimiter_ambiguous: true,
+      delimiter_candidates: [';', '|'],
+      available_columns: ['a;b|c'],
+    });
+
+    mockPreviewDelimiter.mockResolvedValue({
+      ...makeClassification({
+        detectedType: 'tabular',
+        supportedTypes: ['tabular', 'text'],
+        filename: 'ambiguous.csv',
+        fileType: 'csv',
+      }),
+      csv_delimiter: '|',
+      csv_delimiter_label: 'Pipe (|)',
+      delimiter_ambiguous: false,
+      delimiter_candidates: ['|', ';'],
+      available_columns: ['col_a', 'col_b'],
+    });
+
+    renderClassifyPage();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('ambiguous-delimiter-banner')).toBeInTheDocument();
+    });
+
+    const confirmBtn = screen.getByRole('button', { name: /Confirm & Preview Dataset/i });
+    expect(confirmBtn).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText('CSV Delimiter'), { target: { value: '|' } });
+
+    await waitFor(() => {
+      expect(mockPreviewDelimiter).toHaveBeenCalledWith('pend-123', '|');
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('ambiguous-delimiter-banner')).not.toBeInTheDocument();
+      expect(confirmBtn).not.toBeDisabled();
+    });
+  });
+
+  it('never displays Comma when csv_delimiter is null and reparses 1-column ambiguous state to 17-column tabular on manual semicolon selection', async () => {
+    mockGetStatus.mockResolvedValue({
+      ...makeClassification({
+        detectedType: 'ambiguous',
+        supportedTypes: ['tabular', 'text'],
+        filename: 'bank-full.csv',
+        fileType: 'csv',
+        signals: { total_columns: 1, numeric_like_columns: [], free_text_columns: [] },
+      }),
+      csv_delimiter: null,
+      csv_delimiter_label: null,
+      delimiter_ambiguous: false,
+      available_columns: ['age;"job";"marital";"y"'],
+      sample_preview: [{ 'age;"job";"marital";"y"': '58;"management";"married";"no"' }],
+    });
+
+    mockPreviewDelimiter.mockResolvedValue({
+      ...makeClassification({
+        detectedType: 'tabular',
+        supportedTypes: ['tabular', 'text'],
+        filename: 'bank-full.csv',
+        fileType: 'csv',
+        signals: { total_columns: 17, numeric_like_columns: ['age'], free_text_columns: [] },
+      }),
+      csv_delimiter: ';',
+      csv_delimiter_label: 'Semicolon (;)',
+      delimiter_ambiguous: false,
+      available_columns: ['age', 'job', 'marital', 'y'],
+      sample_preview: [{ age: '58', job: 'management', marital: 'married', y: 'no' }],
+    });
+
+    renderClassifyPage();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('csv-delimiter-control')).toBeInTheDocument();
+    });
+
+    const delimSelect = screen.getByLabelText('CSV Delimiter');
+    expect(delimSelect.value).toBe('');
+    expect(screen.getByText('Select delimiter...')).toBeInTheDocument();
+
+    fireEvent.change(delimSelect, { target: { value: ';' } });
+
+    await waitFor(() => {
+      expect(mockPreviewDelimiter).toHaveBeenCalledWith('pend-123', ';');
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pipeline-card-tabular')).toBeInTheDocument();
+      expect(screen.getByText('Columns: 4')).toBeInTheDocument();
+      expect(screen.getByText('management')).toBeInTheDocument();
+    });
+  });
+
+  it('displays missing and unmatched audio validation warnings and Audio Reference Column selector', async () => {
+    mockGetStatus.mockResolvedValue({
+      ...makeClassification({
+        detectedType: 'audio',
+        supportedTypes: ['audio', 'multimodal'],
+        filename: 'speech_bundle.bundle',
+        fileType: 'bundle',
+        signals: {
+          audio_count: 3,
+          formats: ['WAV', 'MP3'],
+          metadata_file: 'metadata.csv',
+          sample_matched_audio: 2,
+          missing_audio_count: 1,
+          missing_audio_files: ['missing_utt.wav'],
+          unmatched_audio_count: 1,
+          unmatched_audio_files: ['extra_clip.mp3'],
+        },
+        reason: 'Audio dataset detected: 3 audio file(s) indexed by metadata.csv.',
+      }),
+      available_columns: ['id', 'filename', 'duration_seconds'],
+      recommended_audio_column: 'filename',
+    });
+
+    renderClassifyPage();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('audio-alignment-warning')).toBeInTheDocument();
+    });
+    expect(screen.getByText(/missing_utt\.wav/i)).toBeInTheDocument();
+    expect(screen.getByText(/extra_clip\.mp3/i)).toBeInTheDocument();
+    expect(screen.getByText('Select Audio Reference Column')).toBeInTheDocument();
   });
 });

@@ -21,6 +21,9 @@ import { formatBytes } from '../utils/formatters';
 
 const MAX_FILE_SIZE_MB = 25;
 const MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
+const AUDIO_EXTENSIONS = ['wav', 'mp3', 'flac', 'ogg'];
+const METADATA_EXTENSIONS = ['csv', 'xlsx', 'xls', 'json', 'jsonl'];
+
 const ACCEPTED_EXTENSIONS = [
   'csv',
   'xlsx',
@@ -37,16 +40,23 @@ const ACCEPTED_EXTENSIONS = [
   'tiff',
   'tif',
   'gif',
+  'wav',
+  'mp3',
+  'flac',
+  'ogg',
 ];
 
 export default function DatasetUploadPage() {
   const fileInputRef = useRef(null);
+  const folderInputRef = useRef(null);
+  const addMoreInputRef = useRef(null);
   const navigate = useNavigate();
   const toast = useToast();
 
   const [dragActive, setDragActive] = useState(false);
   const [selectedFiles, setSelectedFiles] = useState([]);
   const [datasetName, setDatasetName] = useState('');
+  const [csvDelimiter, setCsvDelimiter] = useState('');
   const [validationError, setValidationError] = useState('');
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -56,7 +66,7 @@ export default function DatasetUploadPage() {
     for (const file of fileList) {
       const ext = file.name.split('.').pop()?.toLowerCase() || '';
       if (!ACCEPTED_EXTENSIONS.includes(ext)) {
-        return `Unsupported format '.${ext}'. Accepted: CSV, XLSX, XLS, TXT, JSON, JSONL, ZIP, JPG, PNG, WebP, BMP, TIFF, GIF.`;
+        return `Unsupported format '.${ext}'. Accepted: CSV, XLSX, XLS, TXT, JSON, JSONL, ZIP, JPG, PNG, WebP, BMP, TIFF, GIF, WAV, MP3, FLAC, OGG.`;
       }
       if (file.size === 0) {
         return `File "${file.name}" is empty (0 bytes).`;
@@ -68,20 +78,47 @@ export default function DatasetUploadPage() {
     return '';
   };
 
-  const handleFileSelection = (fileList) => {
-    const arr = Array.from(fileList || []);
+  const handleFileSelection = (fileList, { append = false, fromFolder = false } = {}) => {
+    let arr = Array.from(fileList || []);
+    if (fromFolder) {
+      arr = arr.filter((f) => {
+        const lowerName = (f.name || '').toLowerCase();
+        return !lowerName.startsWith('.') && lowerName !== 'thumbs.db' && lowerName !== 'desktop.ini';
+      });
+    }
     setValidationError('');
     setProgress(0);
-    const err = validateClientFiles(arr);
+    const merged = append
+      ? (() => {
+          const seen = new Set(
+            selectedFiles.map((f) => `${f.webkitRelativePath || f.name}::${f.size}`)
+          );
+          const next = [...selectedFiles];
+          for (const f of arr) {
+            const key = `${f.webkitRelativePath || f.name}::${f.size}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              next.push(f);
+            }
+          }
+          return next;
+        })()
+      : arr;
+    const err = validateClientFiles(merged);
     if (err) {
-      setSelectedFiles([]);
+      if (!append) setSelectedFiles([]);
       setValidationError(err);
       toast.error(err, 'Validation Failed');
       return;
     }
-    setSelectedFiles(arr);
-    if (!datasetName) {
-      setDatasetName(arr.length === 1 ? arr[0].name : `${arr[0].name.split('.')[0]}_dataset`);
+    setSelectedFiles(merged);
+    if (!datasetName && merged.length > 0) {
+      const firstRel = merged[0].webkitRelativePath;
+      const folderRoot = fromFolder && firstRel && firstRel.includes('/') ? firstRel.split('/')[0] : '';
+      setDatasetName(
+        folderRoot ||
+          (merged.length === 1 ? merged[0].name : `${merged[0].name.split('.')[0]}_dataset`)
+      );
     }
   };
 
@@ -104,6 +141,7 @@ export default function DatasetUploadPage() {
     try {
       const classification = await uploadUnifiedDataset(selectedFiles, {
         datasetName,
+        delimiter: hasCsvSelected ? csvDelimiter : '',
         onUploadProgress: (pct) => setProgress(Math.max(5, pct)),
       });
       setProgress(100);
@@ -138,14 +176,37 @@ export default function DatasetUploadPage() {
   const resetUpload = () => {
     setSelectedFiles([]);
     setDatasetName('');
+    setCsvDelimiter('');
     setValidationError('');
     setProgress(0);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
+    if (folderInputRef.current) {
+      folderInputRef.current.value = '';
+    }
+    if (addMoreInputRef.current) {
+      addMoreInputRef.current.value = '';
+    }
+  };
+
+  const removeSelectedFile = (index) => {
+    const next = selectedFiles.filter((_, idx) => idx !== index);
+    setSelectedFiles(next);
+    if (next.length === 0) {
+      setDatasetName('');
+      setCsvDelimiter('');
+    }
   };
 
   const totalSelectedBytes = selectedFiles.reduce((acc, f) => acc + (f.size || 0), 0);
+  const hasCsvSelected = selectedFiles.some((f) => f.name?.toLowerCase().endsWith('.csv'));
+  const selectedAudioCount = selectedFiles.filter((f) =>
+    AUDIO_EXTENSIONS.includes(f.name?.split('.').pop()?.toLowerCase() || '')
+  ).length;
+  const selectedMetaCount = selectedFiles.filter((f) =>
+    METADATA_EXTENSIONS.includes(f.name?.split('.').pop()?.toLowerCase() || '')
+  ).length;
 
   return (
     <DashboardLayout>
@@ -214,10 +275,33 @@ export default function DatasetUploadPage() {
               ref={fileInputRef}
               type="file"
               multiple
-              accept=".csv,.xlsx,.xls,.txt,.json,.jsonl,.zip,.jpg,.jpeg,.png,.webp,.bmp,.tiff,.tif,.gif"
+              accept=".csv,.xlsx,.xls,.txt,.json,.jsonl,.zip,.jpg,.jpeg,.png,.webp,.bmp,.tiff,.tif,.gif,.wav,.mp3,.flac,.ogg"
               disabled={uploading}
               onChange={(e) => {
                 if (e.target.files?.length) handleFileSelection(e.target.files);
+              }}
+              className="hidden"
+            />
+            <input
+              ref={folderInputRef}
+              type="file"
+              multiple
+              webkitdirectory=""
+              directory=""
+              disabled={uploading}
+              onChange={(e) => {
+                if (e.target.files?.length) handleFileSelection(e.target.files, { fromFolder: true });
+              }}
+              className="hidden"
+            />
+            <input
+              ref={addMoreInputRef}
+              type="file"
+              multiple
+              accept=".csv,.xlsx,.xls,.txt,.json,.jsonl,.zip,.jpg,.jpeg,.png,.webp,.bmp,.tiff,.tif,.gif,.wav,.mp3,.flac,.ogg"
+              disabled={uploading}
+              onChange={(e) => {
+                if (e.target.files?.length) handleFileSelection(e.target.files, { append: true });
               }}
               className="hidden"
             />
@@ -227,21 +311,32 @@ export default function DatasetUploadPage() {
             </div>
 
             <h2 className="mt-4 text-lg font-semibold text-[#101828]">
-              Drag and drop Tabular, Text, Image, Audio, Conversional or Multimodal datasets here
+              Drag and drop Tabular, Text, Image, Speech/Audio, Conversational or Multimodal datasets here
             </h2>
             <p className="mt-1 text-xs text-ink-muted sm:text-sm">
-              Upload single files, multiple images, images + CSV metadata, or a ZIP archive with nested folders.
+              Upload single files, multiple audio/image files with CSV metadata, a dataset folder, or a ZIP archive.
             </p>
 
-            <MotionButton
-              type="button"
-              disabled={uploading}
-              onClick={() => fileInputRef.current?.click()}
-              className="mt-5 inline-flex items-center gap-2 rounded-xl border border-sky-200 bg-white px-5 py-2.5 text-xs font-semibold text-[#101828] shadow-sm hover:bg-[#EAF6FF] disabled:opacity-60"
-            >
-              <FolderOpen className="h-4 w-4 text-sky-600" />
-              Browse Files
-            </MotionButton>
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+              <MotionButton
+                type="button"
+                disabled={uploading}
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-2 rounded-xl border border-sky-200 bg-white px-5 py-2.5 text-xs font-semibold text-[#101828] shadow-sm hover:bg-[#EAF6FF] disabled:opacity-60"
+              >
+                <FolderOpen className="h-4 w-4 text-sky-600" />
+                Browse Files
+              </MotionButton>
+              <MotionButton
+                type="button"
+                disabled={uploading}
+                onClick={() => folderInputRef.current?.click()}
+                className="inline-flex items-center gap-2 rounded-xl border border-sky-200 bg-white px-5 py-2.5 text-xs font-semibold text-[#101828] shadow-sm hover:bg-[#EAF6FF] disabled:opacity-60"
+              >
+                <FolderOpen className="h-4 w-4 text-sky-600" />
+                Select Folder
+              </MotionButton>
+            </div>
 
             <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5 text-[11px] text-ink-subtle">
               <span className="rounded-full border border-sky-200/80 bg-white px-3.5 py-1">
@@ -254,11 +349,8 @@ export default function DatasetUploadPage() {
                 Image / Multimodal: <strong className="text-[#101828]">ZIP, JPG, PNG, WebP, BMP, TIFF, GIF</strong>
               </span>
               <span className="rounded-full border border-sky-200/80 bg-white px-3.5 py-1">
-                Audio: <strong className="text-[#101828]">MP3, WAV, FLAC, OGG</strong>
-              </span> 
-               <span className="rounded-full border border-sky-200/80 bg-white px-3.5 py-1">
-                Conversional: <strong className="text-[#101828]">MP3, WAV, FLAC, OGG</strong>
-              </span> 
+                Speech / Audio: <strong className="text-[#101828]">WAV, MP3, FLAC, OGG (+ CSV)</strong>
+              </span>
               <span className="rounded-full border border-sky-200/80 bg-white px-3.5 py-1">
                 Max per file: <strong className="text-[#101828]">{MAX_FILE_SIZE_MB} MB</strong>
               </span>
@@ -304,12 +396,41 @@ export default function DatasetUploadPage() {
                         {datasetName || selectedFiles[0].name}
                       </p>
                       <p className="text-xs text-ink-subtle">
-                        {selectedFiles.length} file(s) &bull; {formatBytes(totalSelectedBytes)} &bull; Ready for AI Dataset Type Detection
+                        {selectedFiles.length} file(s) &bull; {formatBytes(totalSelectedBytes)}
+                        {selectedAudioCount > 0
+                          ? ` • ${selectedAudioCount} audio${selectedMetaCount > 0 ? ' + metadata' : ''}`
+                          : ''}
+                        {' '}
+                        &bull; Ready for AI Dataset Type Detection
                       </p>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!uploading && (
+                      <button
+                        type="button"
+                        onClick={() => addMoreInputRef.current?.click()}
+                        className="rounded-xl border border-sky-200 bg-white px-3 py-1.5 text-xs font-semibold text-sky-700 hover:bg-sky-50"
+                      >
+                        + Add Files / Metadata CSV
+                      </button>
+                    )}
+                    {hasCsvSelected && (
+                      <select
+                        aria-label="CSV Delimiter Override"
+                        disabled={uploading}
+                        value={csvDelimiter}
+                        onChange={(e) => setCsvDelimiter(e.target.value)}
+                        className="h-9 rounded-xl border border-sky-200 bg-white px-2.5 text-xs font-medium text-[#101828] focus:border-brand-400 focus:outline-none"
+                      >
+                        <option value="">Delimiter: Auto-detect</option>
+                        <option value=",">Comma (,)</option>
+                        <option value=";">Semicolon (;)</option>
+                        <option value={'\t'}>Tab (\t)</option>
+                        <option value="|">Pipe (|)</option>
+                      </select>
+                    )}
                     {!uploading && (
                       <button
                         type="button"
@@ -340,6 +461,33 @@ export default function DatasetUploadPage() {
                     </MotionButton>
                   </div>
                 </div>
+
+                {selectedFiles.length > 1 && (
+                  <div className="mt-3 max-h-32 overflow-y-auto rounded-xl border border-sky-100 bg-white/80 px-3 py-2">
+                    <div className="flex flex-wrap gap-1.5">
+                      {selectedFiles.map((f, idx) => (
+                        <span
+                          key={`${f.webkitRelativePath || f.name}-${idx}`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-sky-200/80 bg-[#F7FBFF] px-2 py-0.5 text-[11px] text-[#101828]"
+                        >
+                          <span className="max-w-[180px] truncate" title={f.webkitRelativePath || f.name}>
+                            {f.webkitRelativePath || f.name}
+                          </span>
+                          {!uploading && (
+                            <button
+                              type="button"
+                              onClick={() => removeSelectedFile(idx)}
+                              aria-label={`Remove ${f.name}`}
+                              className="text-slate-400 hover:text-rose-600"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {uploading && (
                   <div className="mt-4 space-y-1.5">

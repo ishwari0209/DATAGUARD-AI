@@ -29,6 +29,7 @@ from app.agents.text.text_supervisor import (
     initial_text_agent_states,
     run_text_detection_pipeline,
 )
+from app.evaluation.efficiency_metrics import track_pipeline_resources
 from app.models.text_dataset import (
     TextAnalysisRun,
     TextCleanedExport,
@@ -178,11 +179,12 @@ def execute_text_analysis_run(
             (time.perf_counter() - prep_t0) * 1000.0,
         )
 
-        pipeline_result = run_text_detection_pipeline(
-            preprocessed=preprocessed,
-            config=config,
-            progress_callback=_on_progress,
-        )
+        with track_pipeline_resources() as exec_telemetry:
+            pipeline_result = run_text_detection_pipeline(
+                preprocessed=preprocessed,
+                config=config,
+                progress_callback=_on_progress,
+            )
         logger.info(
             "text_run_pipeline_finished run_id=%s total_issues=%d total_suggestions=%d total_ms=%.2f",
             run_id,
@@ -203,6 +205,11 @@ def execute_text_analysis_run(
             dataset_version="original",
         )
         summary_report["quality_score"] = before_eval
+        summary_report["execution_metrics"] = {
+            "wall_clock_ms": exec_telemetry.get("wall_clock_ms"),
+            "heap_memory_mb": exec_telemetry.get("heap_memory_mb"),
+            "process_memory_mb": exec_telemetry.get("process_memory_mb"),
+        }
         summary_report["quality_evaluation"] = {
             "before": before_eval,
             "after": None,

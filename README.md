@@ -1,168 +1,336 @@
-# DataGuard AI
 
-**Autonomous Multi-Agent Data Quality Management Platform — Phase 1 & Phase 2**
+# 🛡️ DataGuard AI
 
-DataGuard AI combines deterministic dataset ingestion and validation (Phase 1) with an autonomous LangGraph multi-agent data quality analysis, scoring, and human-in-the-loop correction workflow (Phase 2).
+### Autonomous Multi-Agent Data Quality Management Platform
 
----
+**Detect smarter. Correct safely. Trust your data.**
 
-## Implemented Capabilities
+An AI-powered multi-modal data quality platform that detects issues,
+recommends evidence-based corrections, and evaluates data quality
+improvements while preserving original datasets.
 
-### Phase 1 — Core Platform & Ingestion
-- Public SaaS landing website, Firebase Authentication (Email/Password, reset password, route protection)
-- Protected dashboard, dataset upload (`.csv`, `.xlsx`) with magic-byte, size, header, and duplicate-column validation
-- Immutable storage of raw uploaded datasets in `Backend/storage/uploads/`
-- Horizontally scrollable dataset preview (up to 20 rows) and dataset management (search, filter, sort, delete)
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=for-the-badge&logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-Backend-009688?style=for-the-badge&logo=fastapi&logoColor=white)
+![React](https://img.shields.io/badge/React-Frontend-61DAFB?style=for-the-badge&logo=react&logoColor=black)
+![LangGraph](https://img.shields.io/badge/LangGraph-Agent%20Orchestration-1C3C3C?style=for-the-badge)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Database-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
+:::
 
-### Phase 2 — Autonomous Multi-Agent Data Quality Analysis
-- **Missing Value Detection Agent**: Detects `null`, `NaN`, and empty/whitespace strings per column, calculates missing counts & percentages, ranks worst columns, and recommends imputation strategies.
-- **Duplicate Detection Agent**: Detects exact duplicate rows and key-column potential duplicates with 1-based row numbers, counts, and percentages.
-- **Anomaly Detection Agent**: Uses **Scikit-learn Isolation Forest** (with median imputation + standard scaling) to flag unusual numerical values, affected columns, row numbers, and anomaly severity scores for review.
-- **Data Correction Agent**: Proposes missing-value imputation, duplicate removal, text casing/whitespace standardization, ambiguity-safe ISO 8601 date normalization, and invalid-value review. Generates a structured Pydantic `CorrectionEvidence` payload (detection method, rule applied, reference values, statistical calculation, confidence, manual-review flag, and explanation source) for every suggestion. Supports optional **Google Gemini API** (`GEMINI_API_KEY`) validated via Pydantic with automatic deterministic Python fallback.
-- **Supervisor Agent (LangGraph)**: Orchestrates all specialized agents via `StateGraph`, tracks real per-agent status, validates findings, computes the 0–100 Data Quality Score, and generates a unified report.
-- **Human-in-the-Loop Control**: Original uploaded files remain strictly immutable; users explicitly approve or reject individual/bulk suggestions and apply approved fixes to a **separate cleaned dataset export** (`Backend/storage/cleaned/`).
+------------------------------------------------------------------------
 
----
+## ✨ Overview
 
-## Data Quality Score Formula (0–100)
+Real-world datasets often contain missing values, duplicate records,
+invalid entries, inconsistent formats, noisy text, incorrect labels, and
+low-quality media. These problems can affect analytics, reporting, and
+machine-learning outcomes.
 
-```text
-Overall Score = 0.30 * Completeness + 0.25 * Uniqueness + 0.25 * Validity + 0.20 * Consistency
+**DataGuard AI** brings detection, review, correction, and evaluation
+into one unified workspace. Its multi-agent architecture analyzes
+datasets according to their content and routes them through suitable
+quality-analysis pipelines.
+
+## 🚀 Key Features
+
+### 📂 Multi-Modal Dataset Support
+
+-   **Tabular:** CSV, XLSX, and XLS datasets.
+-   **Text:** TXT, CSV, JSON, and JSONL text data.
+-   **Images:** Image files and image metadata.
+-   **Audio / Speech:** WAV, MP3, FLAC, and OGG files.
+-   **Conversational:** Conversation and dialogue data.
+-   **Multimodal:** Supported combinations of structured data and media.
+
+### 🤖 Multi-Agent Quality Analysis
+
+  -----------------------------------------------------------------------
+  Agent / Pipeline                    Responsibility
+  ----------------------------------- -----------------------------------
+  Missing Value Agent                 Detects missing, empty, and null
+                                      values.
+
+  Duplicate Detection Agent           Identifies exact and supported
+                                      similarity-based duplicates.
+
+  Anomaly Detection Agent             Finds unusual patterns and
+                                      potential outliers.
+
+  Invalid Value Agent                 Detects values that violate
+                                      supported rules and constraints.
+
+  Text Quality Agents                 Analyze text noise, spelling,
+                                      grammar, duplicates, and labels.
+
+  Image Quality Agent                 Checks image dimensions, blur,
+                                      noise, brightness, and contrast.
+
+  Audio Signal Quality Agent          Checks loudness, background noise,
+                                      silence, clipping, and signal
+                                      clarity.
+
+  Supervisor Agents                   Coordinate analysis and correction
+                                      workflows.
+  -----------------------------------------------------------------------
+
+### 🧹 Evidence-Based Data Correction
+
+-   Presents recommendations with reasoning and evidence.
+-   Supports approve, reject, skip, edit, and manual-review workflows.
+-   Applies supported corrections to actual data and media files.
+-   Supports image resizing, sharpening, upscaling, and denoising.
+-   Supports audio noise reduction, loudness normalization, clarity
+    enhancement, and silence trimming.
+-   Preserves original uploaded data and stores cleaned outputs
+    separately.
+-   Supports correction history and undo workflows where available.
+
+> **Safety principle:** Uncertain changes should remain subject to
+> review. The system should not invent missing information or claim that
+> irrecoverable image or audio details can always be restored.
+
+### 📊 Data Quality Evaluation
+
+The evaluation workflow supports benchmark-based assessment using
+corrupted inputs, clean references, and optional AI-cleaned outputs.
+
+Evaluation areas include:
+
+-   Detection Precision, Recall, and F1-score.
+-   Correction accuracy.
+-   Data preservation.
+-   Processing efficiency.
+-   Before-and-after Data Quality Score (DQS).
+-   Ground-truth comparison for supported evaluation workflows.
+
+The current DQS model is:
+
+\[ DQS = 0.30C + 0.25U + 0.25V + 0.20S \]
+
+Where **C** = Completeness, **U** = Uniqueness, **V** = Validity, and
+**S** = Consistency. Each component is measured on a 0--100 scale.
+
+### 📈 Interactive Workspace
+
+-   Dataset overview and management.
+-   Dataset classification and preview.
+-   Agent execution status.
+-   Issue categories and correction status.
+-   Before-and-after quality reports.
+-   Evaluation dashboard and downloadable reports.
+
+------------------------------------------------------------------------
+
+## 🧰 Technology Stack
+
+  Layer                 Technologies
+  --------------------- ---------------------------
+  Frontend              React, Vite, Tailwind CSS
+  Backend               Python, FastAPI
+  Agent orchestration   LangGraph
+  Data processing       Pandas, NumPy
+  Machine learning      Scikit-learn
+  Database              PostgreSQL, SQLAlchemy
+  Authentication        Firebase Authentication
+  Testing               Pytest, Vitest
+
+------------------------------------------------------------------------
+
+## 🏗️ High-Level Architecture
+
+``` text
+                     ┌──────────────────────┐
+                     │      User / UI       │
+                     │    React + Vite      │
+                     └──────────┬───────────┘
+                                │
+                                ▼
+                     ┌──────────────────────┐
+                     │    FastAPI Backend   │
+                     │ Upload / Auth / API  │
+                     └──────────┬───────────┘
+                                │
+                                ▼
+                     ┌──────────────────────┐
+                     │ Dataset Classification│
+                     │   & Pipeline Routing  │
+                     └──────────┬───────────┘
+                                │
+                                ▼
+                     ┌──────────────────────┐
+                     │  LangGraph Supervisor│
+                     └──────────┬───────────┘
+                                │
+            ┌───────────────────┼───────────────────┐
+            ▼                   ▼                   ▼
+      ┌───────────┐       ┌───────────┐       ┌───────────┐
+      │ Tabular   │       │   Text    │       │   Media   │
+      │  Agents   │       │  Agents   │       │  Agents   │
+      └─────┬─────┘       └─────┬─────┘       └─────┬─────┘
+            └───────────────────┼───────────────────┘
+                                ▼
+                     ┌──────────────────────┐
+                     │ Correction Review    │
+                     │ Approve / Reject     │
+                     └──────────┬───────────┘
+                                ▼
+                     ┌──────────────────────┐
+                     │ Correction Processor │
+                     │ Cleaned Output       │
+                     └──────────┬───────────┘
+                                ▼
+                     ┌──────────────────────┐
+                     │ Evaluation & Reports │
+                     └──────────────────────┘
 ```
 
-- **Completeness (30%)**: `100 * (1 - missing_cells / total_cells)`
-- **Uniqueness (25%)**: `100 * (1 - exact_duplicate_rows / total_rows)` minus up to `10` pts for partial key duplicates
-- **Validity (25%)**: `100 * (1 - min(1, (anomaly_rows + invalid_cells) / total_rows))`
-- **Consistency (20%)**: `100 * (1 - min(1, inconsistent_format_cells / total_cells))`
+------------------------------------------------------------------------
 
-### Phase 3 — Unified Multi-Modal Platform (Text, Image & Multimodal Pipelines)
-- **Unified Dataset Classification**: Automatically inspects uploaded content, structure, columns, ZIP archives, and image references to route datasets into **Tabular**, **Text**, **Image**, or **Multimodal** pipelines (with manual override when ambiguous).
-- **Text Quality Pipeline**: Missing Text, Duplicate Text (Exact, Normalized, Semantic), Text Noise, Spelling & Grammar, Structure & Label Validation, Text Correction Agent, and Before/After DQS comparison.
-- **Image & Multimodal Pipeline**:
-  - **Safe Ingestion & Preprocessing** (`JPG/JPEG`, `PNG`, `WebP`, `BMP`, `TIFF`, `GIF`, multi-file uploads, and nested ZIP archives with path-traversal, symlink, and zip-bomb protections).
-  - **Shared Image Agents (`Backend/app/agents/image/`)**:
-    - `MissingImageAgent`: missing files, null/broken paths, corrupted/unreadable images, and missing multimodal/annotation references (`Replace Image`, `Remove Row`, `Reject`).
-    - `DuplicateImageAgent`: SHA-256 exact duplicate detection and configurable-threshold 2D DCT pHash near-duplicate detection (with group evidence & mandatory manual review), plus separate `image_label_conflict` detection.
-    - `ImageQualityAgent`: Laplacian-variance blur, low-resolution, tiny images, over/underexposure, extreme aspect ratios, and pixel noise estimation.
-    - `ImageFormatAgent`: unsupported formats, extension mismatches, unusual color modes, and dimension inconsistencies with safe export-only normalization.
-    - `ImageLabelAgent`: validates missing, empty, invalid, and inconsistent labels when annotations exist (skips cleanly on unlabeled datasets).
-    - `ImageCorrectionAgent` & `ImageSupervisor` / `MultimodalSupervisor` (LangGraph `StateGraph`): coordinates shared Image Agents, `DuplicateTextAgent`, and Tabular Agents on multimodal records without double-analyzing any field.
-  - **Before & After DQS Evaluation**: Evaluates `DQS = 0.30 × Completeness + 0.25 × Uniqueness + 0.25 × Validity + 0.20 × Consistency` before correction and only computes the After score after applying corrections to a separate cleaned ZIP export (with `N/A` reporting when dimensions cannot be evaluated).
+## ⚙️ Getting Started
 
----
+### Prerequisites
 
-## Project Structure
+-   Python 3.12
+-   Node.js and npm
+-   PostgreSQL
+-   Git
+-   Firebase project credentials for authentication
 
-```text
-DATAGUARD-AI/
-├── Backend/
-│   ├── app/
-│   │   ├── agents/             # LangGraph Supervisor + Missing, Duplicate, Anomaly, Correction, Scorer
-│   │   ├── api/routes/         # users, upload, datasets, analysis
-│   │   ├── core/               # config, firebase admin, security dependency
-│   │   ├── database/           # SQLAlchemy base & PostgreSQL connection
-│   │   ├── models/             # User, Dataset, AnalysisRun, AgentFinding, DataQualityScore, CorrectionSuggestion, CorrectionDecision, CleanedDatasetExport
-│   │   ├── schemas/            # Pydantic request/response schemas
-│   │   ├── services/           # file_service, profiling_service, analysis_service
-│   │   ├── utils/              # validators (CSV/XLSX headers, magic bytes, size)
-│   │   └── main.py             # FastAPI application entrypoint
-│   ├── storage/uploads/        # Immutable raw uploaded files
-│   ├── storage/cleaned/        # Separate cleaned dataset exports
-│   ├── tests/                  # Pytest Phase 1 & Phase 2 tests
-│   ├── .env.example
-│   └── requirements.txt
-└── Frontend/
-    ├── src/
-    │   ├── components/         # Layout, Analysis progress/charts/corrections, Preview table, Modals
-    │   ├── context/            # AuthContext (Firebase), ToastContext
-    │   ├── pages/              # Landing, Auth, Dashboard, Datasets, Upload, Detail, AnalysisDashboard, AnalysisHub
-    │   ├── services/           # Axios API client, datasetService, analysisService
-    │   └── App.jsx             # Router & route protection
-    ├── .env.example
-    └── package.json
+### 1. Clone the repository
+
+``` bash
+git clone <YOUR_REPOSITORY_URL>
+cd DATAGUARD-AI
 ```
 
----
+### 2. Backend setup
 
-## Setup & Execution
-
-### 1. Firebase & Optional Gemini Configuration
-1. Enable **Authentication → Email/Password** in Firebase Console and save your Service Account JSON outside `Frontend/` (e.g., `Backend/firebase-service-account.json`).
-2. *(Optional)* Obtain a Google Gemini API key and set `GEMINI_API_KEY` (and `GEMINI_MODEL=gemini-2.5-flash`) in `Backend/.env`:
-   - **When configured:** Minimized, anonymized metadata and Python-calculated statistics are sent to Gemini, and structured JSON explanations are validated via Pydantic (`Explanation Source: Gemini AI`). Gemini never invents statistics.
-   - **When missing or unavailable:** The correction engine automatically falls back to deterministic Python rules (`Explanation Source: Python Rules`) without interrupting analysis.
-
-### Explainable Correction Engine Architecture
-1. **Issue Detection** (Missing, Duplicate, Isolation Forest Anomaly, Domain Sign, Text & Date Consistency)
-2. **Statistical Analysis** (Python/Pandas median, mode, IQR, frequencies)
-3. **Rule Evaluation** (Business rules & ambiguity checks)
-4. **Correction Recommendation** (Original vs. proposed values)
-5. **Evidence Generation** (`CorrectionEvidence` Pydantic schema persisted in PostgreSQL)
-6. **Optional Gemini Explanation** (Structured JSON validated via `GeminiEnrichmentResponse`)
-7. **Pydantic Validation**
-8. **Human Approval** (Interactive UI with expandable **View Reasoning & Evidence**, Approve/Reject, and separate cleaned export)
-
-### 2. Backend (`Backend/`)
-```powershell
+``` bash
 cd Backend
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-copy .env.example .env
-# Update DATABASE_URL, FIREBASE_CREDENTIALS_PATH, and optional GEMINI_API_KEY in .env
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-Run backend tests:
-```powershell
-pytest -v
+Activate the environment on Windows CMD:
+
+``` cmd
+.venv\Scripts\activate
 ```
 
-### 3. Frontend (`Frontend/`)
-```powershell
+Install dependencies:
+
+``` bash
+python -m pip install -r requirements.txt
+```
+
+Configure the backend environment variables using the project's
+environment template and your local credentials. Set the database
+connection and Firebase Admin credentials as required by the
+application.
+
+Start the backend:
+
+``` bash
+python -m uvicorn app.main:app --reload --port 8000
+```
+
+Backend API: `http://localhost:8000`\
+API documentation: `http://localhost:8000/docs`
+
+### 3. Frontend setup
+
+Open a second terminal:
+
+``` bash
 cd Frontend
 npm install
-copy .env.example .env
-# Populate VITE_API_BASE_URL and VITE_FIREBASE_* keys in .env
 npm run dev
 ```
 
-Build frontend for production:
-```powershell
-npm run build
+Open the local URL printed by Vite.
+
+------------------------------------------------------------------------
+
+## 🔄 Typical Workflow
+
+1.  **Upload:** Select supported dataset or media files.
+2.  **Classify:** Review the detected dataset type and processing
+    pipeline.
+3.  **Preview:** Inspect the dataset structure, records, or media.
+4.  **Analyze:** Run the relevant quality-analysis agents.
+5.  **Review:** Inspect detected issues, evidence, and recommendations.
+6.  **Approve:** Approve suitable corrections or keep uncertain cases
+    for manual review.
+7.  **Apply:** Run approved corrections.
+8.  **Verify:** Compare original and cleaned data, including media
+    playback or previews where supported.
+9.  **Evaluate:** Use benchmark references and ground truth to measure
+    results.
+10. **Export:** Download cleaned outputs and reports.
+
+------------------------------------------------------------------------
+
+## 🧪 Testing
+
+### Backend
+
+From the `Backend` directory, activate the virtual environment and run:
+
+``` bash
+pytest tests -q
 ```
 
----
+### Frontend
 
-## API Endpoints
+From the `Frontend` directory, run:
 
-| Method | Endpoint | Auth | Purpose |
-| --- | --- | --- | --- |
-| `GET` | `/api/health` | Public | System health check |
-| `GET` | `/api/users/me` | Firebase Bearer | Fetch/provision authenticated user |
-| `POST` | `/api/datasets/upload` | Firebase Bearer | Upload, validate, and profile CSV/XLSX |
-| `GET` | `/api/datasets` | Firebase Bearer | List owned datasets + dashboard stats |
-| `GET` | `/api/datasets/{dataset_id}` | Firebase Bearer | Dataset metadata & column schema |
-| `GET` | `/api/datasets/{dataset_id}/preview` | Firebase Bearer | Limited preview (up to 20 rows) |
-| `DELETE` | `/api/datasets/{dataset_id}` | Firebase Bearer | Delete dataset & stored files |
-| `POST` | `/api/datasets/{dataset_id}/analyze` | Firebase Bearer | Start LangGraph multi-agent analysis |
-| `GET` | `/api/datasets/{dataset_id}/analyses` | Firebase Bearer | List analysis runs for a dataset |
-| `GET` | `/api/analysis` | Firebase Bearer | List user's analysis runs & scores |
-| `GET` | `/api/analysis/{run_id}/status` | Firebase Bearer | Real-time agent progress & status |
-| `GET` | `/api/analysis/{run_id}/results` | Firebase Bearer | Unified quality score, findings & suggestions |
-| `GET` | `/api/analysis/{run_id}/findings` | Firebase Bearer | Agent-specific findings |
-| `GET` | `/api/analysis/{run_id}/suggestions` | Firebase Bearer | Correction suggestions |
-| `POST` | `/api/suggestions/{suggestion_id}/decision` | Firebase Bearer | Approve or reject a suggestion |
-| `POST` | `/api/analysis/{run_id}/suggestions/bulk-decision` | Firebase Bearer | Bulk approve/reject suggestions |
-| `POST` | `/api/analysis/{run_id}/apply-corrections` | Firebase Bearer | Generate separate cleaned dataset export |
-| `GET` | `/api/analysis/{run_id}/cleaned/download` | Firebase Bearer | Download separate cleaned dataset |
-| `POST` | `/api/datasets/unified/upload` | Firebase Bearer | Upload file(s) or ZIP and classify dataset type |
-| `POST` | `/api/datasets/unified/{pending_id}/confirm` | Firebase Bearer | Confirm/override Tabular, Text, Image, or Multimodal |
-| `GET` | `/api/image-datasets/{dataset_id}/preview` | Firebase Bearer | Paginated image gallery / multimodal preview |
-| `POST` | `/api/image-datasets/{dataset_id}/analyze` | Firebase Bearer | Start Image/Multimodal LangGraph pipeline |
-| `GET` | `/api/image-analysis/{run_id}/results` | Firebase Bearer | Image/Multimodal findings, suggestions & Before/After DQS |
-| `POST` | `/api/image-suggestions/{suggestion_id}/decision` | Firebase Bearer | Approve, reject, edit, or select inline action |
-| `POST` | `/api/image-suggestions/{suggestion_id}/replace-image` | Firebase Bearer | Upload replacement image for missing/corrupted/low-quality item |
-| `POST` | `/api/image-analysis/{run_id}/apply-corrections` | Firebase Bearer | Build separate cleaned ZIP & evaluate After DQS |
-| `POST` | `/api/image-analysis/{run_id}/undo` | Firebase Bearer | Undo applied image/multimodal corrections |
-| `GET` | `/api/image-analysis/{run_id}/cleaned/download` | Firebase Bearer | Download separate cleaned ZIP export |
+``` bash
+npm test -- --run
+```
+
+Use the project's configured test environment and database settings when
+running the full test suite.
+
+------------------------------------------------------------------------
+
+## 🔐 Data Handling & Safety
+
+-   Original uploaded files are preserved.
+-   Cleaned outputs are stored separately from source data.
+-   Corrections should be applied only through the supported review and
+    processing workflow.
+-   Uncertain or potentially destructive changes should require manual
+    review.
+-   Keep database credentials, Firebase service-account files, API keys,
+    and `.env` files out of version control.
+
+------------------------------------------------------------------------
+
+## 🗺️ Project Roadmap
+
+Potential areas for continued improvement:
+
+-   Expand benchmark coverage across dataset types and real-world
+    conditions.
+-   Improve cross-modal dataset classification and metadata alignment.
+-   Strengthen correction quality evaluation and preservation checks.
+-   Improve scalability for larger datasets and media collections.
+-   Add clearer explanations and confidence calibration for uncertain
+    findings.
+
+------------------------------------------------------------------------
+
+## 👩‍💻 About
+
+**DataGuard AI** is an ongoing AI and software engineering project
+focused on autonomous data quality management.
+
+The project explores how specialized agents, data-processing techniques,
+and human-in-the-loop correction workflows can work together to make
+datasets more reliable and useful.
+
+::: {align="center"}
+### 🛡️ DataGuard AI
+
+**Make every dataset more reliable.**
+
+*Built with Python, React, FastAPI, LangGraph, and a passion for AI.*
+:::

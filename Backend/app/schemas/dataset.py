@@ -18,6 +18,7 @@ class DatasetRead(BaseModel):
     id: int
     filename: str
     file_type: str
+    csv_delimiter: Optional[str] = None
     file_size: int
     total_rows: int
     total_columns: int
@@ -57,6 +58,8 @@ class DatasetPreviewResponse(BaseModel):
     columns: List[ColumnSchema]
     preview_row_count: int
     rows: List[Dict[str, Any]]
+    csv_delimiter: Optional[str] = None
+    csv_delimiter_label: Optional[str] = None
 
 
 class DatasetUploadResponse(BaseModel):
@@ -67,6 +70,8 @@ class DatasetUploadResponse(BaseModel):
     columns: List[ColumnSchema]
     preview_row_count: int
     rows: List[Dict[str, Any]]
+    csv_delimiter: Optional[str] = None
+    csv_delimiter_label: Optional[str] = None
 
 
 class DeleteDatasetResponse(BaseModel):

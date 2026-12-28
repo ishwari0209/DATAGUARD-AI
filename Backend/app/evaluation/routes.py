@@ -1,7 +1,7 @@
 import json
 from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.security import get_current_user
 from app.database.connection import get_db
+from app.evaluation.completed_run_evaluator import list_completed_pipeline_runs
 from app.evaluation.evaluation_engine import (
     build_evaluation_report_markdown,
     create_benchmark_from_upload,
@@ -18,11 +19,13 @@ from app.evaluation.schemas import (
     BenchmarkDetailResponse,
     BenchmarkRead,
     BenchmarkUploadResponse,
+    CompletedPipelineRunOption,
     CorrectionEvaluationResult,
     DetectionEvaluationResult,
     EfficiencyEvaluationResult,
     EvaluationRunRead,
     EvaluationRunRequest,
+    EvaluationStatusResponse,
     ModelPerformanceComparisonResult,
     PreservationEvaluationResult,
 )
@@ -75,22 +78,30 @@ async def _read_upload_bounded(upload: UploadFile, max_bytes: int, max_mb: int) 
 async def upload_evaluation_benchmark(
     corrupted_file: UploadFile = File(...),
     clean_file: Optional[UploadFile] = File(default=None),
+    cleaned_file: Optional[UploadFile] = File(default=None),
     name: str = Form(default=""),
     description: Optional[str] = Form(default=None),
     annotations_json: Optional[str] = Form(default=None),
+    dataset_type_hint: Optional[str] = Form(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> BenchmarkUploadResponse:
     """
-    Upload a corrupted dataset along with an optional clean reference dataset and/or
-    JSON ground-truth error annotations.
+    Upload a corrupted dataset along with an optional clean reference dataset,
+    an optional pre-cleaned AI output dataset, and/or JSON ground-truth error
+    annotations across all supported DataGuard AI dataset types.
     """
     settings = get_settings()
     max_bytes = settings.max_upload_size_bytes
     corrupted_bytes = await _read_upload_bounded(corrupted_file, max_bytes, settings.MAX_UPLOAD_SIZE_MB)
     clean_bytes = (
         await _read_upload_bounded(clean_file, max_bytes, settings.MAX_UPLOAD_SIZE_MB)
-        if clean_file is not None
+        if clean_file is not None and clean_file.filename
+        else None
+    )
+    cleaned_bytes = (
+        await _read_upload_bounded(cleaned_file, max_bytes, settings.MAX_UPLOAD_SIZE_MB)
+        if cleaned_file is not None and cleaned_file.filename
         else None
     )
 
@@ -99,19 +110,37 @@ async def upload_evaluation_benchmark(
         description=description,
         corrupted_filename=corrupted_file.filename,
         corrupted_bytes=corrupted_bytes,
-        clean_filename=clean_file.filename if clean_file else None,
+        clean_filename=clean_file.filename if clean_file and clean_file.filename else None,
         clean_bytes=clean_bytes,
+        cleaned_filename=cleaned_file.filename if cleaned_file and cleaned_file.filename else None,
+        cleaned_bytes=cleaned_bytes,
         annotations_json=annotations_json,
         max_bytes=max_bytes,
         max_mb=settings.MAX_UPLOAD_SIZE_MB,
         current_user=current_user,
         db=db,
+        dataset_type_hint=dataset_type_hint,
     )
     return BenchmarkUploadResponse(
         message="Evaluation benchmark uploaded successfully.",
         benchmark=BenchmarkRead.model_validate(bench),
         annotations_count=len(bench.ground_truth_annotations or []),
     )
+
+
+@router.get("/completed-runs", response_model=List[CompletedPipelineRunOption])
+def list_completed_runs_for_evaluation(
+    dataset_type: Optional[Literal["tabular", "text", "conversational", "image", "audio", "multimodal"]] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> List[CompletedPipelineRunOption]:
+    """List completed pipeline analysis runs and their cleaned exports for read-only evaluation."""
+    items = list_completed_pipeline_runs(
+        user_id=current_user.id,
+        db=db,
+        dataset_type=dataset_type,
+    )
+    return [CompletedPipelineRunOption(**item) for item in items]
 
 
 @router.get("/benchmarks", response_model=List[BenchmarkRead])
@@ -152,15 +181,17 @@ def get_evaluation_benchmark(
 @router.post("/run", response_model=EvaluationRunRead, status_code=status.HTTP_201_CREATED)
 def run_evaluation_endpoint(
     payload: EvaluationRunRequest,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> EvaluationRunRead:
-    """Execute the 5-parameter DataGuard AI Evaluation Engine."""
+    """Execute the Modality-Aware DataGuard AI Evaluation Engine (sync or background async)."""
     eval_run = run_comprehensive_evaluation(
         user_id=current_user.id,
         db=db,
         benchmark_id=payload.benchmark_id,
         dataset_id=payload.dataset_id,
+        source_dataset_type=payload.source_dataset_type,
         analysis_run_id=payload.analysis_run_id,
         cleaned_export_id=payload.cleaned_export_id,
         auto_apply_mode=payload.auto_apply_mode,
@@ -169,8 +200,22 @@ def run_evaluation_endpoint(
         duplicate_columns=payload.duplicate_columns,
         composite_key_columns=payload.composite_key_columns,
         similarity_threshold=payload.similarity_threshold,
+        modality_config=payload.modality_config,
+        async_execution=payload.async_execution,
+        background_tasks=background_tasks,
     )
     return EvaluationRunRead.model_validate(eval_run)
+
+
+@router.get("/{evaluation_id}/status", response_model=EvaluationStatusResponse)
+def get_evaluation_status(
+    evaluation_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> EvaluationStatusResponse:
+    """Poll real 8-stage evaluation progress and per-agent execution status."""
+    rec = _get_owned_evaluation(evaluation_id, current_user, db)
+    return EvaluationStatusResponse.model_validate(rec)
 
 
 @router.get("/history", response_model=List[EvaluationRunRead])

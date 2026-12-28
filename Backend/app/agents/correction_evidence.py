@@ -225,6 +225,7 @@ def build_anomaly_evidence(
     q1 = col_stats.get("q1")
     q3 = col_stats.get("q3")
     other_list = list(other_methods_flagged or [])
+    is_cat_rarity = selected_method == "Frequency Rarity"
 
     base_conf = 0.44 + min(0.20, abs(robust_z) * 0.02)
     if low_statistical_confidence:
@@ -232,11 +233,14 @@ def build_anomaly_evidence(
     confidence = round(max(0.30, min(0.68, base_conf)), 2)
 
     bounds_txt = applicable_bounds or f"score = {anomaly_score}; robust |z| = {robust_z}"
-    calculation = (
-        f"Method: {selected_method} | {bounds_txt}; "
-        f"Reference median of {valid_count} genuine '{col_name}' values = {median_val} "
-        f"(IQR = [{q1}, {q3}], skew={col_stats.get('skewness', '—')})"
-    )
+    if is_cat_rarity:
+        calculation = f"Method: Frequency Rarity | {bounds_txt}; Core categories: {col_stats.get('core_categories', [])}"
+    else:
+        calculation = (
+            f"Method: {selected_method} | {bounds_txt}; "
+            f"Reference median of {valid_count} genuine '{col_name}' values = {median_val} "
+            f"(IQR = [{q1}, {q3}], skew={col_stats.get('skewness', '—')})"
+        )
     prefix = "Newly discovered on cleaned dataset: " if newly_discovered else ""
     other_note = (
         f" Independently corroborated by: {', '.join(other_list)} (agreement indicates extremity, not proof of error)."
@@ -244,16 +248,30 @@ def build_anomaly_evidence(
         else ""
     )
     sel_note = f" {method_selection_reason}" if method_selection_reason else ""
+    ref_note = (
+        "Rare categories may represent valid edge cases rather than errors; keep original, mark as valid, or correct manually."
+        if is_cat_rarity
+        else f"The genuine reference median is {median_val}. Because extreme values may be legitimate domain observations, manual verification is recommended rather than automatically replacing this value."
+    )
     explanation = (
         f"{prefix}{col_name} = {original_val} at row {row_number} was flagged as a statistical anomaly by "
-        f"{selected_method} ({bounds_txt}).{sel_note}{other_note} "
-        f"The genuine reference median is {median_val}. Because extreme values may be legitimate domain "
-        f"observations, manual verification is recommended rather than automatically replacing this value."
+        f"{selected_method} ({bounds_txt}).{sel_note}{other_note} {ref_note}"
     )
     rationale = (
         "Low statistical confidence due to small sample size; manual review required."
         if low_statistical_confidence
-        else "Statistical extremity (even across multiple methods) highlights unusual values, not confirmed errors."
+        else "Statistical extremity or rarity highlights unusual values, not confirmed validity errors."
+    )
+
+    optional_est = (
+        col_stats.get("optional_statistical_estimate")
+        if is_cat_rarity
+        else (median_val if median_val is not None else proposed_median)
+    )
+    optional_est_method = (
+        "Dominant Mode (Estimate Only)"
+        if (is_cat_rarity and optional_est is not None)
+        else ("Reference Median (Estimate Only)" if optional_est is not None else None)
     )
 
     return CorrectionEvidence(
@@ -262,6 +280,7 @@ def build_anomaly_evidence(
         reference_values={
             "column": col_name,
             "row_number": row_number,
+            "finding_classification": "anomaly",
             "selected_method": selected_method,
             "distribution_type": distribution_type,
             "applicable_bounds": bounds_txt,
@@ -281,6 +300,10 @@ def build_anomaly_evidence(
             "q3": q3,
             "min": col_stats.get("min"),
             "max": col_stats.get("max"),
+            "core_categories": col_stats.get("core_categories"),
+            "core_coverage_pct": col_stats.get("core_coverage_pct"),
+            "optional_statistical_estimate": optional_est,
+            "optional_estimate_method": optional_est_method,
             "newly_discovered": newly_discovered,
             "model_config": model_config or {},
         },
@@ -368,21 +391,45 @@ def build_invalid_value_evidence(finding: Dict[str, Any]) -> CorrectionEvidence:
     }
     det_method = f"Invalid Value Agent ({cat_labels.get(v_cat, v_cat.title())})"
 
+    finding_cls = str(
+        finding.get("finding_classification")
+        or ref_stats.get("finding_classification")
+        or "invalid"
+    )
     ref_vals: Dict[str, Any] = {
         "column": col_name,
         "row_number": row_num,
+        "finding_classification": finding_cls,
         "validation_category": v_cat,
         "expected_constraint": expected,
         "violated_value": orig,
         "validation_rule": rule,
+        "suggested_candidate": finding.get("suggested_value"),
+        "correction_method": ref_stats.get("correction_method") or finding.get("suggested_strategy", "manual_review"),
+        "correction_basis": ref_stats.get("correction_basis") or "manual_verification_required",
         **ref_stats,
     }
 
     calc_parts = [f"Observed='{orig}' vs expected: {expected}"]
+    if ref_stats.get("correction_method") and finding.get("suggested_value"):
+        calc_parts.append(
+            f"{ref_stats['correction_method']} -> {finding['suggested_value']} "
+            f"(basis={ref_stats.get('correction_basis', 'statistical_estimation')})"
+        )
     if ref_stats.get("non_negative_median") is not None:
         calc_parts.append(f"non-negative median={ref_stats['non_negative_median']} (n={ref_stats.get('valid_non_negative_count')})")
+    elif ref_stats.get("median") is not None:
+        calc_parts.append(
+            f"valid median={ref_stats['median']}, mean={ref_stats.get('mean')}, "
+            f"skewness={ref_stats.get('skewness')}, outliers={ref_stats.get('outlier_count')}"
+        )
     elif ref_stats.get("expected_total") is not None:
         calc_parts.append(f"verified qty × unit_price = {ref_stats['expected_total']}")
+
+    basis_label = ref_stats.get("correction_basis") or "manual_verification_required"
+    conf_val = float(finding.get("confidence", 0.90))
+    if basis_label == "statistical_estimation" and ref_stats.get("confidence") is not None:
+        conf_val = float(ref_stats["confidence"])
 
     return CorrectionEvidence(
         detection_method=det_method,
@@ -390,8 +437,10 @@ def build_invalid_value_evidence(finding: Dict[str, Any]) -> CorrectionEvidence:
         reference_values=ref_vals,
         calculation="; ".join(calc_parts),
         explanation=reason,
-        confidence=finding.get("confidence", 0.90),
-        confidence_rationale=f"Deterministic {cat_labels.get(v_cat, v_cat)} check on row {row_num}.",
+        confidence=conf_val,
+        confidence_rationale=(
+            f"Deterministic {cat_labels.get(v_cat, v_cat)} check on row {row_num} ({basis_label})."
+        ),
         requires_manual_review=bool(finding.get("requires_manual_review", True)),
         explanation_source="Python Rules",
         validation_category=v_cat,

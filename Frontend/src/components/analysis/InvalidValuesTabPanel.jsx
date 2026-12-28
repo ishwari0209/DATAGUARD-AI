@@ -59,6 +59,24 @@ const TRUST_BADGE = {
   },
 };
 
+const CLASSIFICATION_BADGE = {
+  invalid: { label: 'Invalid', cls: 'bg-rose-50 text-rose-700 ring-rose-200' },
+  uncertain: { label: 'Needs Review', cls: 'bg-amber-50 text-amber-800 ring-amber-200' },
+  valid: { label: 'Valid', cls: 'bg-emerald-50 text-emerald-700 ring-emerald-200' },
+};
+
+function isUncertainInvalidSuggestion(item) {
+  const ev = item?.evidence || {};
+  const ref = ev.reference_values || {};
+  const prop = String(item?.proposed_value || '');
+  return (
+    ref.finding_classification === 'uncertain' ||
+    ref.uncertain === true ||
+    prop.startsWith('Needs human review') ||
+    prop.startsWith('Uncertain')
+  );
+}
+
 const CATEGORY_BADGE = {
   range: { label: 'Range Violation', cls: 'bg-rose-50 text-rose-700 ring-rose-200' },
   data_type: { label: 'Data Type Mismatch', cls: 'bg-amber-50 text-amber-800 ring-amber-200' },
@@ -147,6 +165,7 @@ export default function InvalidValuesTabPanel({
   const [editSuggestionsError, setEditSuggestionsError] = useState('');
   const [editActionError, setEditActionError] = useState('');
   const [rescanning, setRescanning] = useState(false);
+  const [classificationFilter, setClassificationFilter] = useState('all');
 
   const fallbackColsRef = useRef([]);
   fallbackColsRef.current = useMemo(() => {
@@ -235,8 +254,15 @@ export default function InvalidValuesTabPanel({
       byCat[c] = (byCat[c] || 0) + 1;
     });
     const statusCounts = computeCategoryCounts(invalidSuggs);
+    const uncertainCount = invalidSuggs.filter(isUncertainInvalidSuggestion).length;
+    const confirmedInvalidCount = invalidSuggs.length - uncertainCount;
+    const flaggedColSet = new Set(invalidSuggs.map((s) => s.target_column).filter(Boolean));
+    const validColsCount = Math.max(0, columns.length - flaggedColSet.size);
     return {
       total: invalidSuggs.length,
+      confirmedInvalidCount,
+      uncertainCount,
+      validColsCount,
       actionable: statusCounts.actionable,
       pending: statusCounts.pending + statusCounts.correction_proposed,
       approved: statusCounts.approved,
@@ -247,11 +273,21 @@ export default function InvalidValuesTabPanel({
       business: byCat.business_rule,
       crossColumn: byCat.cross_column,
     };
-  }, [invalidSuggs]);
+  }, [invalidSuggs, columns]);
+
+  const filteredInvalidSuggs = useMemo(() => {
+    if (classificationFilter === 'invalid') {
+      return invalidSuggs.filter((s) => !isUncertainInvalidSuggestion(s));
+    }
+    if (classificationFilter === 'uncertain') {
+      return invalidSuggs.filter((s) => isUncertainInvalidSuggestion(s));
+    }
+    return invalidSuggs;
+  }, [invalidSuggs, classificationFilter]);
 
   const groupedByColumn = useMemo(() => {
     const map = new Map();
-    invalidSuggs.forEach((s) => {
+    filteredInvalidSuggs.forEach((s) => {
       const col = s.target_column || 'General';
       if (!map.has(col)) map.set(col, []);
       map.get(col).push(s);
@@ -270,7 +306,7 @@ export default function InvalidValuesTabPanel({
         explanation: firstEv.explanation || items[0]?.explanation,
       };
     });
-  }, [invalidSuggs]);
+  }, [filteredInvalidSuggs]);
 
   const handleSuggestAiRules = async () => {
     if (!datasetId) return;
@@ -1027,7 +1063,7 @@ export default function InvalidValuesTabPanel({
       {invalidSuggs.length === 0 ? (
         <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-12 text-center shadow-card">
           <CheckCircle2 className="mx-auto h-9 w-9 text-emerald-600" />
-          <h3 className="mt-3 text-base font-bold text-[#101828]">No Invalid Values Detected</h3>
+          <h3 className="mt-3 text-base font-bold text-[#101828]">All Columns Valid Under Active Constraints</h3>
           <p className="mt-1 text-xs text-ink-muted">
             No records violated your active approved range, data type, format, domain, business,
             cross-column, or reference rules.
@@ -1035,6 +1071,34 @@ export default function InvalidValuesTabPanel({
         </div>
       ) : (
         <div className="space-y-4">
+          {/* Generalized Classification Filter & Valid Summary */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-sky-200/80 bg-white/95 px-5 py-3.5 shadow-card">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {[
+                { key: 'all', label: `All Flagged (${categorySummary.total})` },
+                { key: 'invalid', label: `Invalid (${categorySummary.confirmedInvalidCount})` },
+                { key: 'uncertain', label: `Needs Review (${categorySummary.uncertainCount})` },
+              ].map((pill) => (
+                <button
+                  key={pill.key}
+                  type="button"
+                  onClick={() => setClassificationFilter(pill.key)}
+                  className={`rounded-lg px-3 py-1 font-semibold transition-all ${
+                    classificationFilter === pill.key
+                      ? 'bg-[#101828] text-white'
+                      : 'border border-sky-200 bg-[#F8FBFF] text-[#101828] hover:bg-[#EAF6FF]'
+                  }`}
+                >
+                  {pill.label}
+                </button>
+              ))}
+            </div>
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-[11px] font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-200">
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              Valid Columns: {categorySummary.validColsCount} / {columns.length || categorySummary.validColsCount}
+            </span>
+          </div>
+
           {groupedByColumn.map((group) => {
             const catMeta = CATEGORY_BADGE[group.vCat] || CATEGORY_BADGE.business_rule;
             return (
@@ -1089,10 +1153,27 @@ export default function InvalidValuesTabPanel({
                         const isApplied = item.status === 'applied';
                         const isBusy = busyId === item.id;
                         const isEditing = editingId === item.id;
+                        const isUncertain = isUncertainInvalidSuggestion(item);
+                        const isStatEstimate =
+                          ref.correction_basis === 'statistical_estimation' &&
+                          item.action_type === 'manual_review';
+                        const hasVerifiedDirectFix =
+                          !isUncertain &&
+                          !isStatEstimate &&
+                          (item.action_type === 'replace_value' ||
+                            item.action_type === 'set_missing' ||
+                            item.action_type === 'remove_record');
                         const hasDirectFix =
                           item.action_type === 'replace_value' ||
                           item.action_type === 'set_missing' ||
                           item.action_type === 'remove_record';
+                        const clsMeta = isUncertain
+                          ? CLASSIFICATION_BADGE.uncertain
+                          : CLASSIFICATION_BADGE.invalid;
+                        const optionalEst =
+                          ref.optional_estimate ||
+                          ref.optional_statistical_estimate ||
+                          (isUncertain ? ref.candidate_canonical : null);
                         const selectedTier = ref.selected_trust_tier;
                         const tierMeta = selectedTier ? TRUST_BADGE[selectedTier] : null;
                         const datePair = editSuggestionsData?.row_context?._cross_column_date_pair;
@@ -1101,7 +1182,12 @@ export default function InvalidValuesTabPanel({
                           <React.Fragment key={item.id}>
                             <tr className="hover:bg-[#F8FBFF]">
                               <td className="whitespace-nowrap px-4 py-3 font-mono font-bold text-[#101828]">
-                                Row {item.row_number}
+                                <div>Row {item.row_number}</div>
+                                <span
+                                  className={`mt-1 inline-flex rounded-full px-2 py-0.5 text-[10px] font-bold ring-1 ring-inset ${clsMeta.cls}`}
+                                >
+                                  {clsMeta.label}
+                                </span>
                               </td>
                               <td className="px-4 py-3">
                                 <div className="flex flex-wrap items-center gap-2">
@@ -1109,14 +1195,21 @@ export default function InvalidValuesTabPanel({
                                     {item.original_value}
                                   </span>
                                   <ArrowRight className="h-3.5 w-3.5 text-sky-500" />
-                                  {hasDirectFix ? (
+                                  {hasVerifiedDirectFix ? (
                                     <span className="rounded-lg bg-emerald-50 px-2.5 py-1 font-mono text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
                                       {item.proposed_value}
+                                    </span>
+                                  ) : isUncertain ? (
+                                    <span className="inline-flex items-center gap-1 rounded-lg bg-amber-50 px-2.5 py-1 font-mono text-[11px] font-semibold text-amber-800 ring-1 ring-amber-200">
+                                      <AlertTriangle className="h-3 w-3" />
+                                      Needs Human Review
                                     </span>
                                   ) : (
                                     <span className="inline-flex items-center gap-1 rounded-lg bg-amber-50 px-2.5 py-1 font-mono text-[11px] font-semibold text-amber-800 ring-1 ring-amber-200">
                                       <AlertTriangle className="h-3 w-3" />
-                                      {item.proposed_value}
+                                      {isStatEstimate
+                                        ? `Estimate: ${item.proposed_value} (Approval Req.)`
+                                        : item.proposed_value}
                                     </span>
                                   )}
                                   {tierMeta && (
@@ -1127,6 +1220,11 @@ export default function InvalidValuesTabPanel({
                                     </span>
                                   )}
                                 </div>
+                                {isUncertain && optionalEst && (
+                                  <p className="mt-1 font-mono text-[10px] text-ink-subtle">
+                                    Optional estimate (unverified): {String(optionalEst)}
+                                  </p>
+                                )}
                               </td>
                               <td className="max-w-md px-4 py-3">
                                 <p className="text-xs font-medium text-[#101828]">

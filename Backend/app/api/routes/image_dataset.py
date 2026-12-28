@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from typing import Optional
 
@@ -56,10 +57,13 @@ from app.schemas.image_dataset import (
 )
 from app.services.file_service import (
     delete_cleaned_file,
+    delete_cleaned_image_dir,
     delete_image_bundle,
     resolve_record_image_disk_path,
+    resolve_safe_cleaned_image_dir,
     resolve_safe_cleaned_path,
     resolve_safe_image_bundle_dir,
+    resolve_safe_image_member_path,
     resolve_safe_thumbnail_path,
 )
 from app.services.image_analysis_service import (
@@ -737,6 +741,69 @@ def download_cleaned_image_dataset_endpoint(
     return FileResponse(path=str(file_path), media_type="application/zip", filename=export_filename)
 
 
+@router.get("/image-analysis/{run_id}/cleaned/records/{record_id}/image")
+def get_cleaned_image_record_file(
+    run_id: int,
+    record_id: str,
+    export_id: Optional[int] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Serve a processed cleaned image file from the separate cleaned output directory for Before/After preview."""
+    run = _get_owned_image_run(db, run_id, current_user)
+    q = db.query(ImageCleanedExport).filter(
+        ImageCleanedExport.image_analysis_run_id == run.id,
+        ImageCleanedExport.user_id == current_user.id,
+        ImageCleanedExport.is_reverted.is_(False),
+    )
+    if export_id is not None:
+        q = q.filter(ImageCleanedExport.id == export_id)
+    exp = q.order_by(desc(ImageCleanedExport.created_at), desc(ImageCleanedExport.id)).first()
+    if not exp:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No active cleaned image export found.",
+        )
+
+    qe = (run.summary_report or {}).get("quality_evaluation") or {}
+    exp_entry = (qe.get("exports") or {}).get(str(exp.id)) or {}
+    cleaned_dir_name = (
+        (exp_entry.get("after") or {}).get("cleaned_dir_name")
+        or (qe.get("after") or {}).get("cleaned_dir_name")
+    )
+    if not cleaned_dir_name:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Cleaned image directory is unavailable for this export.",
+        )
+
+    cleaned_dir = resolve_safe_cleaned_image_dir(cleaned_dir_name)
+    manifest_file = cleaned_dir / "cleaned_manifest.json"
+    rel_path: Optional[str] = None
+    if manifest_file.is_file():
+        try:
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+            for item in manifest.get("records") or []:
+                if str(item.get("record_id")) == str(record_id):
+                    rel_path = item.get("relative_path")
+                    break
+        except Exception:
+            rel_path = None
+
+    if not rel_path:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Processed cleaned image not found for this record.",
+        )
+    target_path = resolve_safe_image_member_path(cleaned_dir, rel_path)
+    if not target_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Processed cleaned image file missing on disk.",
+        )
+    return FileResponse(path=str(target_path))
+
+
 @router.delete("/image-datasets/{dataset_id}", response_model=ImageDatasetDeleteResponse)
 def delete_image_dataset_endpoint(
     dataset_id: int,
@@ -749,11 +816,22 @@ def delete_image_dataset_endpoint(
         e.stored_filename
         for e in db.query(ImageCleanedExport).filter(ImageCleanedExport.image_dataset_id == ds.id).all()
     ]
+    cleaned_dirs = []
+    for r in db.query(ImageAnalysisRun).filter(ImageAnalysisRun.image_dataset_id == ds.id).all():
+        qe = (r.summary_report or {}).get("quality_evaluation") or {}
+        if isinstance(qe.get("after"), dict) and qe["after"].get("cleaned_dir_name"):
+            cleaned_dirs.append(qe["after"]["cleaned_dir_name"])
+        for val in (qe.get("exports") or {}).values():
+            cd = ((val or {}).get("after") or {}).get("cleaned_dir_name")
+            if cd:
+                cleaned_dirs.append(cd)
     db.delete(ds)
     db.commit()
     delete_image_bundle(bundle_id)
     for cf in cleaned_files:
         delete_cleaned_file(cf)
+    for cd in set(cleaned_dirs):
+        delete_cleaned_image_dir(cd)
     return ImageDatasetDeleteResponse(
         message="Image dataset and associated analysis runs deleted successfully.",
         dataset_id=dataset_id,

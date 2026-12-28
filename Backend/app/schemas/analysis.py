@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class AnalyzeDatasetRequest(BaseModel):
@@ -145,6 +145,8 @@ class CorrectionEvidence(BaseModel):
     low_statistical_confidence: Optional[bool] = None
     validation_category: Optional[str] = None
     expected_constraint: Optional[str] = None
+    review_status: Optional[str] = None
+    verification_metadata: Optional[Dict[str, Any]] = None
 
 
 class CorrectionSuggestionRead(BaseModel):
@@ -165,6 +167,7 @@ class CorrectionSuggestionRead(BaseModel):
     explanation_source: str = "Python Rules"
     evidence: Optional[CorrectionEvidence] = None
     status: str
+    review_status: Optional[str] = None
     created_at: datetime
 
     @field_validator("evidence", mode="before")
@@ -173,6 +176,21 @@ class CorrectionSuggestionRead(BaseModel):
         if value is None or value == {}:
             return None
         return value
+
+    @model_validator(mode="after")
+    def _populate_review_status(self) -> "CorrectionSuggestionRead":
+        ev_status = self.evidence.review_status if self.evidence else None
+        if self.review_status is None:
+            if self.issue_category == "statistical_anomaly":
+                if self.status in ("verified", "verified_legitimate"):
+                    self.review_status = "verified_legitimate"
+                elif self.status in ("dismissed", "rejected"):
+                    self.review_status = "dismissed"
+                else:
+                    self.review_status = ev_status or self.status
+            else:
+                self.review_status = ev_status or self.status
+        return self
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -449,6 +467,10 @@ class CleanedExportRead(BaseModel):
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class ApplyCorrectionsRequest(BaseModel):
+    include_anomaly_reviews: bool = False
 
 
 class ApplyCorrectionsResponse(BaseModel):

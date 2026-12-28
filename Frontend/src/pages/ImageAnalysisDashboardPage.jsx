@@ -33,6 +33,7 @@ import {
   bulkDecideImageSuggestions,
   decideImageSuggestion,
   downloadCleanedImageDataset,
+  getCleanedRecordImageUrl,
   getImageAnalysisResults,
   getImageAnalysisStatus,
   getImageCorrectionHistory,
@@ -95,6 +96,7 @@ export default function ImageAnalysisDashboardPage() {
   const [editingSuggestionId, setEditingSuggestionId] = useState(null);
   const [editDraft, setEditDraft] = useState('');
   const [editActionMode, setEditActionMode] = useState(null);
+  const [selectedMethods, setSelectedMethods] = useState({});
   const [confirmModal, setConfirmModal] = useState(null);
   const [detailModal, setDetailModal] = useState(null);
   const [keepOneModal, setKeepOneModal] = useState(null);
@@ -294,12 +296,16 @@ export default function ImageAnalysisDashboardPage() {
     if (applying) return;
     try {
       setApplying(true);
+      setError('');
       const res = await applyImageCorrections(runId);
       toast.success(res.message, 'Cleaned Export Generated');
       setConfirmModal(null);
       await Promise.all([fetchResults(page, { silent: true }), loadHistory()]);
     } catch (err) {
-      toast.error(extractApiError(err, 'Failed to apply approved corrections.'));
+      const msg = extractApiError(err, 'Failed to apply approved corrections.');
+      setError(msg);
+      toast.error(msg);
+      await Promise.all([fetchResults(page, { silent: true }), loadHistory()]);
     } finally {
       setApplying(false);
     }
@@ -669,6 +675,46 @@ export default function ImageAnalysisDashboardPage() {
               const isUrlRecord = Boolean(
                 iss.details?.is_url_record || sugg?.evidence?.reference_values?.is_url_record
               );
+              const procResult = sugg?.evidence?.processing_result || null;
+              const cleanedImgPreviewUrl =
+                procResult?.cleaned_image_url ||
+                (isApplied && activeExport && iss.record_id
+                  ? getCleanedRecordImageUrl(runId, iss.record_id, activeExport.id)
+                  : null);
+              const origDims =
+                procResult?.before_dimensions ||
+                iss.details?.observed_dimensions ||
+                (iss.details?.width && iss.details?.height
+                  ? `${iss.details.width}x${iss.details.height}`
+                  : null);
+              const afterDims = procResult?.after_dimensions || null;
+              const procStatus =
+                procResult?.processing_status || (isApplied ? 'applied' : sugg?.status || 'pending');
+              const supportsCropToggle = Boolean(
+                sugg &&
+                  ['normalize_dimensions', 'normalize_dimensions_crop'].includes(sugg.recommended_action)
+              );
+
+              const beforeMetrics = procResult?.before_metrics || iss.details || {};
+              const afterMetrics = procResult?.after_metrics || null;
+              const availableMethods = Array.isArray(sugg?.evidence?.available_methods)
+                ? sugg.evidence.available_methods
+                : [];
+              const chosenMethod =
+                selectedMethods[sugg?.id] || sugg?.edited_value || sugg?.suggested_value || '';
+              const altEnhanceActions = (sugg?.evidence?.available_actions || []).filter(
+                (a) =>
+                  a.key !== sugg?.recommended_action &&
+                  ![
+                    'replace_image',
+                    'replace_url',
+                    'edit_url',
+                    'remove_row',
+                    'reject',
+                    'normalize_dimensions_crop',
+                    'normalize_dimensions',
+                  ].includes(a.key)
+              );
 
               return (
                 <div
@@ -677,9 +723,29 @@ export default function ImageAnalysisDashboardPage() {
                 >
                   <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
                     <div className="flex items-start gap-4 min-w-0">
-                      <div className="h-16 w-16 shrink-0 rounded-xl overflow-hidden border border-sky-100">
-                        <AuthorizedImage src={iss.thumbnail_url} alt={iss.image_path || iss.record_id} />
+                      <div className="flex flex-col items-center gap-1 shrink-0">
+                        <div className="h-16 w-16 rounded-xl overflow-hidden border border-sky-100">
+                          <AuthorizedImage src={iss.thumbnail_url} alt={iss.image_path || iss.record_id} />
+                        </div>
+                        {cleanedImgPreviewUrl && (
+                          <span className="text-[9px] font-semibold uppercase tracking-wide text-ink-subtle">
+                            Original
+                          </span>
+                        )}
                       </div>
+                      {cleanedImgPreviewUrl && (
+                        <div className="flex flex-col items-center gap-1 shrink-0">
+                          <div className="h-16 w-16 rounded-xl overflow-hidden border border-emerald-300 ring-1 ring-emerald-200">
+                            <AuthorizedImage
+                              src={cleanedImgPreviewUrl}
+                              alt={`Enhanced ${iss.image_path || iss.record_id}`}
+                            />
+                          </div>
+                          <span className="text-[9px] font-semibold uppercase tracking-wide text-emerald-700">
+                            Enhanced
+                          </span>
+                        </div>
+                      )}
                       {iss.matched_thumbnail_url && (
                         <div className="h-16 w-16 shrink-0 rounded-xl overflow-hidden border border-indigo-200 relative">
                           <AuthorizedImage src={iss.matched_thumbnail_url} alt={iss.matched_image_path || 'Matched'} />
@@ -749,6 +815,81 @@ export default function ImageAnalysisDashboardPage() {
                         {sugg?.edited_value && (
                           <p className="text-xs font-semibold text-sky-700">
                             Edited Value: {sugg.edited_value}
+                          </p>
+                        )}
+                        {sugg && (origDims || afterDims || procResult?.correction_method || sugg.recommended_action) && (
+                          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
+                            {sugg.recommended_action && (
+                              <span className="rounded-md bg-sky-50 border border-sky-200 px-2 py-0.5 font-semibold text-sky-900">
+                                Strategy: {procResult?.correction_method || sugg.edited_value || sugg.suggested_value || sugg.recommended_action}
+                              </span>
+                            )}
+                            {origDims && (
+                              <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-slate-700">
+                                {afterDims ? `Resolution: ${origDims} → ${afterDims}` : `Resolution: ${origDims}`}
+                              </span>
+                            )}
+                            {(beforeMetrics?.blur_score != null || afterMetrics?.blur_score != null) && (
+                              <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-slate-700">
+                                Sharpness: {beforeMetrics?.blur_score ?? '—'}
+                                {afterMetrics?.blur_score != null ? ` → ${afterMetrics.blur_score}` : ''}
+                              </span>
+                            )}
+                            {(beforeMetrics?.noise_level != null || afterMetrics?.noise_level != null) && (
+                              <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-slate-700">
+                                Noise: {beforeMetrics?.noise_level ?? '—'}
+                                {afterMetrics?.noise_level != null ? ` → ${afterMetrics.noise_level}` : ''}
+                              </span>
+                            )}
+                            {(beforeMetrics?.contrast_std != null || afterMetrics?.contrast_std != null) && (
+                              <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-slate-700">
+                                Contrast: {beforeMetrics?.contrast_std ?? '—'}
+                                {afterMetrics?.contrast_std != null ? ` → ${afterMetrics.contrast_std}` : ''}
+                              </span>
+                            )}
+                            <span
+                              className={`rounded-md px-2 py-0.5 font-semibold capitalize ${
+                                procStatus === 'applied'
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : procStatus === 'failed'
+                                  ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                  : 'bg-slate-50 text-slate-600 border border-slate-200'
+                              }`}
+                            >
+                              Processing: {procStatus}
+                            </span>
+                          </div>
+                        )}
+                        {sugg && !isApplied && availableMethods.length > 1 && (
+                          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                            <label
+                              htmlFor={`method-select-${sugg.id}`}
+                              className="text-[11px] font-semibold text-ink-subtle"
+                            >
+                              Enhancement Method:
+                            </label>
+                            <select
+                              id={`method-select-${sugg.id}`}
+                              value={chosenMethod}
+                              onChange={(e) =>
+                                setSelectedMethods((prev) => ({
+                                  ...prev,
+                                  [sugg.id]: e.target.value,
+                                }))
+                              }
+                              className="h-8 rounded-lg border border-sky-200 bg-[#F5FAFF] px-2.5 text-xs font-medium text-[#101828]"
+                            >
+                              {availableMethods.map((m) => (
+                                <option key={m.key} value={m.key}>
+                                  {m.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+                        {procResult?.processing_error && (
+                          <p className="text-xs font-semibold text-rose-700">
+                            Processing Error: {procResult.processing_error}
                           </p>
                         )}
                       </div>
@@ -899,7 +1040,13 @@ export default function ImageAnalysisDashboardPage() {
                                   (sugg.recommended_action === 'replace_image' && !sugg.replacement_stored_filename) ||
                                   (['edit_url', 'replace_url'].includes(sugg.recommended_action) && !sugg.edited_value)
                                 }
-                                onClick={() => handleDecide(sugg.id, 'approved')}
+                                onClick={() =>
+                                  handleDecide(sugg.id, 'approved', {
+                                    selectedAction: sugg.recommended_action,
+                                    editedValue:
+                                      availableMethods.length > 0 && chosenMethod ? chosenMethod : null,
+                                  })
+                                }
                                 title={
                                   sugg.recommended_action === 'replace_image' && !sugg.replacement_stored_filename
                                     ? 'Upload a replacement image or choose Remove Row'
@@ -912,6 +1059,40 @@ export default function ImageAnalysisDashboardPage() {
                                 <Check className="w-3.5 h-3.5" />
                                 Approve
                               </button>
+                              {altEnhanceActions.map((alt) => (
+                                <button
+                                  key={alt.key}
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    handleDecide(sugg.id, 'approved', {
+                                      selectedAction: alt.key,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 px-3 py-1.5 text-xs font-semibold text-indigo-800"
+                                >
+                                  {alt.label}
+                                </button>
+                              ))}
+                              {supportsCropToggle && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    handleDecide(sugg.id, 'approved', {
+                                      selectedAction:
+                                        sugg.recommended_action === 'normalize_dimensions_crop'
+                                          ? 'normalize_dimensions'
+                                          : 'normalize_dimensions_crop',
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 px-3 py-1.5 text-xs font-semibold text-indigo-800"
+                                >
+                                  {sugg.recommended_action === 'normalize_dimensions_crop'
+                                    ? 'Approve (Pad)'
+                                    : 'Approve (Center Crop)'}
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 disabled={isBusy}
@@ -1059,12 +1240,37 @@ export default function ImageAnalysisDashboardPage() {
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="rounded-xl border border-sky-100 p-3 bg-[#F8FCFF]">
-                <p className="text-[11px] font-bold text-ink-subtle mb-2">Primary Image / Record</p>
+                <p className="text-[11px] font-bold text-ink-subtle mb-2">
+                  Original Image
+                  {detailModal.suggestion?.evidence?.processing_result?.before_dimensions
+                    ? ` (${detailModal.suggestion.evidence.processing_result.before_dimensions})`
+                    : ''}
+                </p>
                 <div className="h-40 rounded-lg overflow-hidden border border-sky-100">
                   <AuthorizedImage src={detailModal.issue.thumbnail_url} alt={detailModal.issue.record_id} className="h-full w-full object-contain bg-slate-50" />
                 </div>
                 <p className="mt-2 text-xs font-mono break-all">{detailModal.issue.image_path || detailModal.issue.record_id}</p>
               </div>
+              {detailModal.suggestion?.evidence?.processing_result?.cleaned_image_url && (
+                <div className="rounded-xl border border-emerald-200 p-3 bg-emerald-50/30">
+                  <p className="text-[11px] font-bold text-emerald-800 mb-2">
+                    Corrected Image
+                    {detailModal.suggestion.evidence.processing_result.after_dimensions
+                      ? ` (${detailModal.suggestion.evidence.processing_result.after_dimensions})`
+                      : ''}
+                  </p>
+                  <div className="h-40 rounded-lg overflow-hidden border border-emerald-200">
+                    <AuthorizedImage
+                      src={detailModal.suggestion.evidence.processing_result.cleaned_image_url}
+                      alt={`Cleaned ${detailModal.issue.record_id}`}
+                      className="h-full w-full object-contain bg-slate-50"
+                    />
+                  </div>
+                  <p className="mt-2 text-xs font-mono break-all">
+                    {detailModal.suggestion.evidence.processing_result.cleaned_image_path || detailModal.issue.image_path}
+                  </p>
+                </div>
+              )}
               {detailModal.issue.matched_thumbnail_url && (
                 <div className="rounded-xl border border-indigo-100 p-3 bg-indigo-50/30">
                   <p className="text-[11px] font-bold text-indigo-700 mb-2">Matched Anchor Image</p>
@@ -1082,6 +1288,51 @@ export default function ImageAnalysisDashboardPage() {
                   <p><strong>Suggested Action:</strong> {detailModal.suggestion.recommended_action}</p>
                   <p><strong>Expected Impact:</strong> {detailModal.suggestion.expected_impact}</p>
                   <p><strong>Confidence:</strong> {Math.round((detailModal.suggestion.confidence || 0) * 100)}%</p>
+                  {detailModal.suggestion.evidence?.processing_result && (
+                    <div className="mt-2 rounded-lg border border-emerald-200 bg-white p-3 space-y-1">
+                      <p>
+                        <strong>Processing Status:</strong>{' '}
+                        <span className="capitalize">{detailModal.suggestion.evidence.processing_result.processing_status}</span>
+                      </p>
+                      <p>
+                        <strong>Correction Method:</strong>{' '}
+                        {detailModal.suggestion.evidence.processing_result.correction_method || detailModal.suggestion.recommended_action}
+                      </p>
+                      {(detailModal.suggestion.evidence.processing_result.before_dimensions ||
+                        detailModal.suggestion.evidence.processing_result.after_dimensions) && (
+                        <p>
+                          <strong>Resolution:</strong>{' '}
+                          {detailModal.suggestion.evidence.processing_result.before_dimensions || '—'} &rarr;{' '}
+                          {detailModal.suggestion.evidence.processing_result.after_dimensions || '—'}
+                        </p>
+                      )}
+                      {(detailModal.suggestion.evidence.processing_result.before_metrics ||
+                        detailModal.suggestion.evidence.processing_result.after_metrics) && (
+                        <div className="flex flex-wrap gap-3 font-mono text-[11px] pt-1">
+                          <span>
+                            Sharpness:{' '}
+                            {detailModal.suggestion.evidence.processing_result.before_metrics?.blur_score ?? '—'} &rarr;{' '}
+                            {detailModal.suggestion.evidence.processing_result.after_metrics?.blur_score ?? '—'}
+                          </span>
+                          <span>
+                            Noise:{' '}
+                            {detailModal.suggestion.evidence.processing_result.before_metrics?.noise_level ?? '—'} &rarr;{' '}
+                            {detailModal.suggestion.evidence.processing_result.after_metrics?.noise_level ?? '—'}
+                          </span>
+                          <span>
+                            Contrast:{' '}
+                            {detailModal.suggestion.evidence.processing_result.before_metrics?.contrast_std ?? '—'} &rarr;{' '}
+                            {detailModal.suggestion.evidence.processing_result.after_metrics?.contrast_std ?? '—'}
+                          </span>
+                        </div>
+                      )}
+                      {detailModal.suggestion.evidence.processing_result.processing_error && (
+                        <p className="text-rose-700 font-semibold">
+                          <strong>Error:</strong> {detailModal.suggestion.evidence.processing_result.processing_error}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </>
               )}
               <pre className="mt-2 overflow-x-auto rounded-lg bg-white p-3 text-[11px] border border-sky-100">

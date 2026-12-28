@@ -1,6 +1,6 @@
 from typing import List, Literal, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
 from sqlalchemy import desc
 from sqlalchemy.engine import Engine
@@ -31,6 +31,7 @@ from app.schemas.analysis import (
     AnomalyBulkActionResponse,
     AnomalyBulkItemResult,
     AnomalyRescanResponse,
+    ApplyCorrectionsRequest,
     ApplyCorrectionsResponse,
     BulkCorrectionDecisionRequest,
     BulkDecisionResponse,
@@ -58,6 +59,7 @@ from app.services.analysis_service import (
     bulk_set_anomaly_action,
     change_missing_value_method,
     compute_suggestion_counts,
+    ensure_anomaly_suggestions_for_run,
     execute_analysis_run,
     get_invalid_value_edit_suggestions,
     is_actionable_suggestion_status,
@@ -271,6 +273,7 @@ def get_analysis_results(
     dataset = _get_owned_dataset(run.dataset_id, current_user, db)
     quality_score = run.quality_score
 
+    ensure_anomaly_suggestions_for_run(run, db)
     findings = (
         db.query(AgentFinding)
         .filter(AgentFinding.analysis_run_id == run.id)
@@ -320,6 +323,7 @@ def get_agent_findings(
 ) -> List[AgentFindingRead]:
     """Fetch agent-specific findings for an analysis run."""
     run = _get_owned_run(run_id, current_user, db)
+    ensure_anomaly_suggestions_for_run(run, db)
     query = db.query(AgentFinding).filter(AgentFinding.analysis_run_id == run.id)
     if agent_name:
         query = query.filter(AgentFinding.agent_name == agent_name)
@@ -336,6 +340,7 @@ def get_correction_suggestions(
         Literal[
             "pending",
             "verified",
+            "verified_legitimate",
             "dismissed",
             "correction_proposed",
             "approved",
@@ -352,11 +357,15 @@ def get_correction_suggestions(
 ) -> List[CorrectionSuggestionRead]:
     """Fetch correction suggestions for a user-owned analysis run with category, status, severity, column, and agent filters."""
     run = _get_owned_run(run_id, current_user, db)
+    ensure_anomaly_suggestions_for_run(run, db)
     query = db.query(CorrectionSuggestion).filter(
         CorrectionSuggestion.analysis_run_id == run.id
     )
     if status_filter:
-        query = query.filter(CorrectionSuggestion.status == status_filter)
+        if status_filter in ("verified", "verified_legitimate"):
+            query = query.filter(CorrectionSuggestion.status.in_(["verified", "verified_legitimate"]))
+        else:
+            query = query.filter(CorrectionSuggestion.status == status_filter)
     if category:
         query = query.filter(CorrectionSuggestion.issue_category == category)
     if severity:
@@ -757,24 +766,38 @@ def choose_duplicate_group_action(
 @router.post("/analysis/{run_id}/apply-corrections", response_model=ApplyCorrectionsResponse)
 def apply_corrections_to_cleaned_dataset(
     run_id: int,
+    payload: Optional[ApplyCorrectionsRequest] = Body(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ApplyCorrectionsResponse:
     """
     Apply user-approved corrections onto a separate cleaned dataset export.
+    When `include_anomaly_reviews=True`, also updates the active cleaned export and
+    Post-Correction Validation Report with verified/dismissed anomaly review decisions
+    without counting verification or dismissal as applied corrections.
     Original uploaded files remain immutable.
     """
     run = _get_owned_run(run_id, current_user, db)
     dataset = _get_owned_dataset(run.dataset_id, current_user, db)
     quality_score = run.quality_score
+    include_reviews = bool(payload.include_anomaly_reviews) if payload else False
     export_record = apply_approved_corrections(
         run=run,
         dataset=dataset,
         current_user=current_user,
         db=db,
+        include_anomaly_reviews=include_reviews,
     )
+    batch_applied = int((export_record.validation_report or {}).get("last_batch_applied_count", export_record.applied_corrections_count))
+    if batch_applied == 0 and include_reviews:
+        msg = (
+            f"Updated '{export_record.filename}' and Post-Correction Validation Report "
+            f"with anomaly review decisions."
+        )
+    else:
+        msg = f"Applied {export_record.applied_corrections_count} approved correction(s) to '{export_record.filename}'."
     return ApplyCorrectionsResponse(
-        message=f"Applied {export_record.applied_corrections_count} approved correction(s) to '{export_record.filename}'.",
+        message=msg,
         cleaned_export=CleanedExportRead.model_validate(export_record),
     )
 
@@ -827,22 +850,30 @@ def reanalyze_cleaned_dataset(
         .filter(
             CorrectionSuggestion.analysis_run_id == parent_run.id,
             CorrectionSuggestion.issue_category == "statistical_anomaly",
-            CorrectionSuggestion.status.in_(["verified", "dismissed"]),
+            CorrectionSuggestion.status.in_(["verified", "verified_legitimate", "dismissed"]),
         )
         .all()
     )
     for anom_s in resolved_anomalies:
-        act_label = "anomaly_verified" if anom_s.status == "verified" else "anomaly_dismissed"
+        is_ver = anom_s.status in ("verified", "verified_legitimate")
+        act_label = "anomaly_verified" if is_ver else "anomaly_dismissed"
         key = (anom_s.row_number, anom_s.target_column, act_label)
         if key not in existing_anom_hist:
+            ev = dict(anom_s.evidence or {})
+            v_meta = dict(ev.get("verification_metadata") or {})
             carried_history.append(
                 {
                     "suggestion_id": anom_s.id,
+                    "finding_id": v_meta.get("finding_id"),
+                    "dataset_id": dataset.id,
+                    "analysis_run_id": parent_run.id,
                     "row_number": anom_s.row_number,
                     "column": anom_s.target_column,
                     "action_type": act_label,
+                    "review_status": "verified_legitimate" if is_ver else "dismissed",
                     "original": anom_s.original_value,
                     "applied": anom_s.original_value,
+                    "rule_context_hash": v_meta.get("rule_context_hash"),
                 }
             )
             existing_anom_hist.add(key)

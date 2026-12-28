@@ -32,6 +32,9 @@ class EvaluationBenchmark(Base):
     clean_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
     clean_stored_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
     clean_file_type: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    cleaned_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    cleaned_stored_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    cleaned_file_type: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
     corrupted_dataset_id: Mapped[int | None] = mapped_column(
         Integer,
@@ -44,9 +47,15 @@ class EvaluationBenchmark(Base):
 
     total_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_columns: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    dataset_type: Mapped[str] = mapped_column(String(32), nullable=False, default="tabular")
+    detected_modalities: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    source_dataset_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_dataset_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
     has_ground_truth: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    annotation_source: Mapped[str] = mapped_column(String(32), nullable=False, default="none")
     ground_truth_annotations: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     annotation_summary: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    validation_report: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -95,10 +104,18 @@ class EvaluationRun(Base):
     )
 
     dataset_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    dataset_type: Mapped[str] = mapped_column(String(32), nullable=False, default="tabular")
+    detected_modalities: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    source_dataset_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_dataset_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    pipeline_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    pipeline_agents: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     dataset_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     dataset_columns: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     has_ground_truth: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    annotation_source: Mapped[str] = mapped_column(String(32), nullable=False, default="none")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="completed")
+    current_stage: Mapped[str | None] = mapped_column(String(64), nullable=True, default="completed")
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     detection_metrics: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
@@ -106,6 +123,9 @@ class EvaluationRun(Base):
     preservation_metrics: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     efficiency_metrics: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     model_performance_metrics: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    modality_metrics: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    progress_state: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    agent_states: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     limitations: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
 
     created_at: Mapped[datetime] = mapped_column(

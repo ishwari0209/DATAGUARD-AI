@@ -25,6 +25,7 @@ class Dataset(Base):
     stored_filename: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     file_path: Mapped[str] = mapped_column(String(512), nullable=False)
     file_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    csv_delimiter: Mapped[str | None] = mapped_column(String(16), nullable=True)
     file_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
     total_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_columns: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

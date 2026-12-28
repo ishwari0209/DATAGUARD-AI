@@ -110,6 +110,30 @@ NON_UNIQUE_GROUPING_COLUMNS: Set[str] = {
     "tenant_id",
     "campaign",
     "campaign_id",
+    "postal",
+    "postal_code",
+    "zip",
+    "zipcode",
+    "zip_code",
+    "pincode",
+    "pin_code",
+    "ticket",
+    "ticket_no",
+    "ticket_number",
+    "booking_ref",
+    "booking_id",
+    "pnr",
+    "cabin",
+    "cabin_no",
+    "seat",
+    "seat_no",
+    "flight",
+    "flight_no",
+    "route",
+    "route_code",
+    "warehouse",
+    "bin",
+    "lot",
 }
 
 _NON_UNIQUE_GROUPING_BASE_TOKENS: Set[str] = {
@@ -138,6 +162,20 @@ _NON_UNIQUE_GROUPING_BASE_TOKENS: Set[str] = {
     "subject",
     "campaign",
     "tenant",
+    "postal",
+    "zip",
+    "zipcode",
+    "pincode",
+    "ticket",
+    "booking",
+    "pnr",
+    "cabin",
+    "seat",
+    "warehouse",
+    "bin",
+    "lot",
+    "route",
+    "flight",
     "project",
     "region",
     "language",
@@ -221,14 +259,32 @@ def _is_non_unique_grouping_column(
     return False
 
 
-def _is_reliable_record_identifier(col_name: str) -> bool:
+def _is_reliable_record_identifier(
+    col_name: str,
+    col_class: Optional[Dict[str, Any]] = None,
+) -> bool:
     norm = _normalize_col_key(col_name)
-    return norm in _RELIABLE_RECORD_ID_COLUMNS or norm.endswith("_record_id")
+    if norm in _RELIABLE_RECORD_ID_COLUMNS or norm.endswith("_record_id"):
+        return True
+    if col_class and col_class.get("semantic_type") == "Identifier (ID)":
+        subtype = col_class.get("identifier_subtype")
+        if subtype == "postal_code":
+            return False
+        if (
+            col_class.get("uniqueness_ratio", 0.0) >= 0.99
+            and col_class.get("valid_count", 0) >= 2
+            and not _is_non_unique_grouping_column(col_name)
+        ):
+            return True
+    return False
 
 
-def _is_distinct_path_or_id_column(col_name: str) -> bool:
+def _is_distinct_path_or_id_column(
+    col_name: str,
+    col_class: Optional[Dict[str, Any]] = None,
+) -> bool:
     norm = _normalize_col_key(col_name)
-    return _is_reliable_record_identifier(col_name) or norm in _DISTINCT_ITEM_PATH_COLUMNS
+    return _is_reliable_record_identifier(col_name, col_class) or norm in _DISTINCT_ITEM_PATH_COLUMNS
 
 _NAME_COL_TOKENS = {
     "name",
@@ -394,12 +450,14 @@ def _select_candidate_key_columns(
             continue
         cls = col_classifications.get(col_str, {})
         sem = cls.get("semantic_type", "")
+        if cls.get("identifier_subtype") == "postal_code":
+            continue
         is_key_sem = sem in ("Identifier (ID)", "Email / Phone")
         is_key_name = bool(KEY_COLUMN_PATTERN.search(col_str))
         if is_key_sem or is_key_name:
             non_null = [v for v in df[col].tolist() if not _is_empty_val(v)]
             if len(non_null) >= 2:
-                if _is_reliable_record_identifier(col_str):
+                if _is_reliable_record_identifier(col_str, cls):
                     reliable_candidates.append(col_str)
                 else:
                     other_candidates.append(col_str)
@@ -714,7 +772,11 @@ def run_duplicate_agent(
         duplicate_columns,
         grouping_columns=extra_grouping_set,
     )
-    distinct_guard_cols = [c for c in cols if _is_distinct_path_or_id_column(c)]
+    distinct_guard_cols = [
+        c for c in cols
+        if _is_distinct_path_or_id_column(c, col_classifications.get(c))
+    ]
+    explicit_key_set: Set[str] = {str(c) for c in (duplicate_columns or []) if c}
     key_dup_extra_rows: List[int] = []
     partial_groups: List[Dict[str, Any]] = []
     key_group_count = 0
@@ -722,6 +784,8 @@ def run_duplicate_agent(
     for key_col in candidate_key_cols:
         cls = col_classifications.get(key_col, {})
         is_grouping_key = _is_non_unique_grouping_column(key_col, extra_grouping_set)
+        is_explicit_key = key_col in explicit_key_set
+        is_primary_key_name = _normalize_col_key(key_col) in _RELIABLE_RECORD_ID_COLUMNS or _normalize_col_key(key_col).endswith("_record_id")
         norm_to_rows: Dict[str, List[int]] = {}
         for idx in range(len(work_df)):
             raw_v = work_df.iloc[idx][key_col]
@@ -785,6 +849,18 @@ def run_duplicate_agent(
                 (is_grouping_key or distinct_guard_hits)
                 and (conflicting or distinct_guard_hits or has_complementary_fill)
             )
+            # Dataset-context guard: when a secondary non-primary identifier repeats across rows that carry
+            # distinct primary record IDs AND conflicting non-key entity attributes (no complementary fill),
+            # do not report shared secondary references (e.g. booking/batch/group codes) as duplicate records
+            # unless the column was explicitly chosen as a duplicate key.
+            if (
+                not is_explicit_key
+                and not is_primary_key_name
+                and distinct_guard_hits
+                and conflicting
+                and not has_complementary_fill
+            ):
+                continue
             if is_potential_conflict:
                 col_has_conflict_only = True
                 grp_dtype = "potential_key_conflict"

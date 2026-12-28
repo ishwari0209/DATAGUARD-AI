@@ -82,9 +82,15 @@ export async function bulkDecideSuggestions(runId, suggestionIds, decision, note
   return response.data;
 }
 
-export async function applyApprovedCorrections(runId) {
-  return deduplicateRequest(`apply-corrections:${runId}`, async () => {
-    const response = await api.post(`/analysis/${runId}/apply-corrections`);
+export async function applyApprovedCorrections(runId, { includeAnomalyReviews = false } = {}) {
+  const key = includeAnomalyReviews
+    ? `apply-corrections:${runId}:anomalies`
+    : `apply-corrections:${runId}`;
+  return deduplicateRequest(key, async () => {
+    const response = await api.post(
+      `/analysis/${runId}/apply-corrections`,
+      includeAnomalyReviews ? { include_anomaly_reviews: true } : undefined
+    );
     return response.data;
   });
 }

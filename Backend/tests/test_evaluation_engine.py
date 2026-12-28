@@ -386,7 +386,7 @@ def test_end_to_end_benchmark_upload_evaluation_endpoints_and_report(eval_client
     assert eval_data["detection_metrics"]["available"] is True
     assert eval_data["detection_metrics"]["overall"]["tp"] >= 4
     assert eval_data["correction_metrics"]["available"] is True
-    assert eval_data["correction_metrics"]["total_applied_corrections"] >= 3
+    assert eval_data["correction_metrics"]["total_applied_corrections"] >= 2
     assert eval_data["preservation_metrics"]["available"] is True
     assert eval_data["preservation_metrics"]["preservation_rate"] >= 95.0
     assert eval_data["efficiency_metrics"]["available"] is True

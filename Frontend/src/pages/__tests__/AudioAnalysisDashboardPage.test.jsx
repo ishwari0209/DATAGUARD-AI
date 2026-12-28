@@ -35,6 +35,7 @@ vi.mock('../../services/audioDatasetService', () => ({
   uploadReplacementAudio: vi.fn(),
   downloadCleanedAudioDataset: (...args) => mockDownloadCleaned(...args),
   downloadAudioQualityReport: (...args) => mockDownloadReport(...args),
+  fetchAuthorizedAudioPathBlobUrl: vi.fn().mockResolvedValue('blob:mock-audio'),
 }));
 
 const BASE_RESULTS = {
@@ -273,5 +274,105 @@ describe('AudioAnalysisDashboardPage overview, charts, review & reports', () => 
         confirm_destructive: false,
       });
     });
+  });
+
+  it('displays side-by-side Original and Enhanced audio players, before/after signal metrics, method, and clipping warning', async () => {
+    mockGetResults.mockResolvedValue({
+      ...BASE_RESULTS,
+      issues: [
+        {
+          id: 401,
+          issue_category: 'audio_signal',
+          issue_type: 'high_background_noise',
+          severity: 'medium',
+          record_id: 'aud_noisy',
+          row_number: 2,
+          audio_path: 'clips/noisy_speech.wav',
+          explanation: 'Elevated background noise floor (-20.0 dBFS).',
+          details: { loudness_lufs: -28.4, noise_floor_db: -20.0, estimated_snr_db: 4.5, clarity_score: 48.0 },
+        },
+        {
+          id: 402,
+          issue_category: 'audio_signal',
+          issue_type: 'audio_clipping',
+          severity: 'high',
+          record_id: 'aud_clip',
+          row_number: 3,
+          audio_path: 'clips/clipped_speech.wav',
+          explanation: 'Peak clipping detected.',
+          details: { clipping_pct: 4.2, peak_amplitude: 1.0, loudness_lufs: -4.2 },
+        },
+      ],
+      suggestions: [
+        {
+          id: 801,
+          issue_id: 401,
+          issue_category: 'audio_signal',
+          issue_type: 'high_background_noise',
+          severity: 'medium',
+          record_id: 'aud_noisy',
+          row_number: 2,
+          audio_path: 'clips/noisy_speech.wav',
+          recommended_action: 'denoise_and_normalize',
+          reasoning: 'Apply spectral noise reduction.',
+          evidence: {
+            processing_result: {
+              processing_status: 'applied',
+              correction_method: 'Spectral Noise Reduction & Loudness Normalization (-20.0 LUFS)',
+              original_audio_url: '/api/audio-datasets/21/records/aud_noisy/audio',
+              cleaned_audio_url: '/api/audio-analysis/88/cleaned/records/aud_noisy/audio',
+              before_metrics: {
+                loudness_lufs: -28.4,
+                noise_floor_db: -20.0,
+                estimated_snr_db: 4.5,
+                clarity_score: 48.0,
+              },
+              after_metrics: {
+                loudness_lufs: -20.1,
+                noise_floor_db: -42.5,
+                estimated_snr_db: 22.4,
+                clarity_score: 86.0,
+              },
+            },
+          },
+          expected_impact: 'Reduces noise floor and normalizes to -20 LUFS.',
+          confidence: 0.88,
+          requires_manual_review: false,
+          status: 'applied',
+        },
+        {
+          id: 802,
+          issue_id: 402,
+          issue_category: 'audio_signal',
+          issue_type: 'audio_clipping',
+          severity: 'high',
+          record_id: 'aud_clip',
+          row_number: 3,
+          audio_path: 'clips/clipped_speech.wav',
+          recommended_action: 'manual_review',
+          reasoning: 'Lost clipped waveform data cannot reliably be recovered.',
+          evidence: { rule_applied: 'audio_signal:audio_clipping' },
+          expected_impact: 'Flagged for manual review.',
+          confidence: 0.72,
+          requires_manual_review: true,
+          status: 'pending',
+        },
+      ],
+      suggestion_counts: { total: 2, pending: 1, approved: 0, rejected: 0, applied: 1 },
+    });
+
+    renderPage();
+
+    await waitFor(() => {
+      expect(screen.getByText(/Enhancement Method: Spectral Noise Reduction/i)).toBeInTheDocument();
+    });
+
+    expect(screen.getByLabelText('Enhanced Audio')).toBeInTheDocument();
+    expect(screen.getAllByLabelText('Original Audio').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/Loudness:\s*-28\.4 LUFS\s*→\s*-20\.1 LUFS/i)).toBeInTheDocument();
+    expect(screen.getByText(/Noise Floor:\s*-20\.0 dBFS\s*→\s*-42\.5 dBFS/i)).toBeInTheDocument();
+    expect(screen.getByText(/Signal Clarity:\s*48\.0\/100\s*→\s*86\.0\/100/i)).toBeInTheDocument();
+    expect(screen.getByText(/cannot be reliably recovered/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Attenuate Headroom/i })).toBeInTheDocument();
   });
 });

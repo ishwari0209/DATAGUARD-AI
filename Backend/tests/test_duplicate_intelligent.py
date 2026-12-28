@@ -327,3 +327,169 @@ def test_grouping_columns_not_classified_as_unique_duplicates_and_potential_conf
     action_keys = [a["key"] for a in groups[0]["available_actions"]]
     assert "keep_one_remove_duplicates" not in action_keys
     assert "dismiss_issue" in action_keys
+
+
+def test_duplicate_removal_followed_by_anomaly_review_apply_keeps_zero_duplicates(dup_client):
+    """
+    Exact reproduction of Run #55 bug:
+    - Dataset has 3 exact duplicate rows across 2 groups + an extreme numerical outlier.
+    - Batch 1 applies both duplicate removals (dropping 3 rows).
+    - Batch 2 verifies the anomaly and refreshes cleaned validation (`include_anomaly_reviews=True`).
+    Post-Correction Validation MUST validate the deduplicated export (not fall back to original rows),
+    keeping remaining duplicates = 0, uniqueness = 100.0, and total_rows aligned with disk CSV.
+    """
+    client, upload_dir, cleaned_dir = dup_client
+
+    rows = [
+        "sepal_length,sepal_width,petal_length,petal_width,species",
+        "5.1,3.5,1.4,0.2,setosa",
+        "4.9,3.1,1.5,0.1,setosa",  # row 2 -> canonical for group 1
+        "4.7,3.2,1.3,0.2,setosa",
+        "4.9,3.1,1.5,0.1,setosa",  # row 4 -> exact dup of row 2
+        "4.9,3.1,1.5,0.1,setosa",  # row 5 -> exact dup of row 2
+        "5.0,3.6,1.4,0.2,setosa",
+        "5.4,3.9,1.7,0.4,setosa",
+        "5.8,2.7,5.1,1.9,virginica",  # row 8 -> canonical for group 2
+        "5.8,2.7,5.1,1.9,virginica",  # row 9 -> exact dup of row 8
+        "5.2,3.4,1.4,0.2,setosa",
+        "5.5,3.5,1.3,0.2,setosa",
+        "6.0,4.8,1.6,0.2,setosa",     # row 12 -> extreme sepal_width anomaly
+    ]
+    raw_csv = ("\n".join(rows) + "\n").encode("utf-8")
+
+    up = client.post("/api/datasets/upload", files={"file": ("iris_dups.csv", io.BytesIO(raw_csv), "text/csv")})
+    assert up.status_code == 201
+    dataset_id = up.json()["dataset"]["id"]
+
+    start = client.post(f"/api/datasets/{dataset_id}/analyze")
+    assert start.status_code == 202
+    run_id = start.json()["run"]["id"]
+
+    res1 = client.get(f"/api/analysis/{run_id}/results").json()
+    dup_suggs = [s for s in res1["suggestions"] if s["issue_category"] == "duplicate"]
+    anom_suggs = [s for s in res1["suggestions"] if s["issue_category"] == "statistical_anomaly"]
+    assert len(dup_suggs) == 2
+    assert len(anom_suggs) >= 1
+
+    # Batch 1: Approve & apply both duplicate groups (drops 3 redundant rows: 12 -> 9 rows)
+    for ds in dup_suggs:
+        assert client.post(f"/api/suggestions/{ds['id']}/decision", json={"decision": "approved"}).status_code == 200
+
+    apply1 = client.post(f"/api/analysis/{run_id}/apply-corrections")
+    assert apply1.status_code == 200, apply1.text
+    exp1 = apply1.json()["cleaned_export"]
+    assert exp1["total_rows"] == 9
+    v1 = exp1["validation_report"]
+    assert v1["duplicate_validation"]["resolved_duplicate_groups"] == 2
+    assert v1["duplicate_validation"]["resolved_duplicate_rows"] == 3
+    assert v1["duplicate_validation"]["remaining_exact_duplicate_groups"] == 0
+    assert v1["duplicate_validation"]["remaining_exact_duplicate_rows"] == 0
+    assert v1["updated_score"]["uniqueness_score"] == 100.0
+
+    # Batch 2: Verify anomalies and apply review refresh (`include_anomaly_reviews=True`)
+    bulk = client.post(
+        f"/api/analysis/{run_id}/anomalies/bulk-action",
+        json={"suggestion_ids": [a["id"] for a in anom_suggs], "action": "verify_keep"},
+    )
+    assert bulk.status_code == 200, bulk.text
+
+    apply2 = client.post(
+        f"/api/analysis/{run_id}/apply-corrections",
+        json={"include_anomaly_reviews": True},
+    )
+    assert apply2.status_code == 200, apply2.text
+    exp2 = apply2.json()["cleaned_export"]
+    v2 = exp2["validation_report"]
+
+    # Must stay 9 rows with 0 duplicate findings remaining!
+    assert exp2["total_rows"] == 9
+    assert v2["confirmed_issues_remaining_count"] == 0
+    assert v2["duplicate_validation"]["remaining_exact_duplicate_groups"] == 0
+    assert v2["duplicate_validation"]["remaining_exact_duplicate_rows"] == 0
+    assert v2["duplicate_validation"]["remaining_unresolved_groups"] == 0
+    assert v2["updated_score"]["uniqueness_score"] == 100.0
+
+    # Duplicate Overview in active run results must reflect 0 remaining duplicates
+    res_after = client.get(f"/api/analysis/{run_id}/results").json()
+    dup_ov = res_after["summary_report"]["duplicate_overview"]
+    assert dup_ov["exact_duplicate_count"] == 0
+    assert dup_ov["exact_duplicate_groups"] == 0
+    assert dup_ov["resolved_duplicate_groups"] == 2
+    assert dup_ov["resolved_duplicate_rows"] == 3
+
+    # Duplicate rescan on run must also see the cleaned export (0 duplicates)
+    rescan = client.post(f"/api/analysis/{run_id}/duplicates/rescan", json={})
+    assert rescan.status_code == 200
+    assert rescan.json()["duplicate_overview"]["total_duplicate_groups"] == 0
+
+
+def test_partial_duplicate_removal_row_shift_and_reanalysis_consistency(dup_client):
+    """
+    Verify:
+    - Applying 1 of 2 duplicate groups resolves 1 group / 2 rows and leaves 1 group / 1 row remaining.
+    - Subsequent missing-value correction at a post-drop row applies cleanly at the shifted row index.
+    - Re-analyzing the cleaned dataset surfaces the remaining duplicate group in Duplicate Review
+      even when its sequential group ID becomes EXACT-001.
+    """
+    client, _upload_dir, cleaned_dir = dup_client
+
+    rows = [
+        "id,item,price",
+        "1,Alpha,100",
+        "2,Beta,200",
+        "1,Alpha,100",  # row 3 -> dup of row 1 (EXACT-001)
+        "1,Alpha,100",  # row 4 -> dup of row 1 (EXACT-001)
+        "3,Gamma,300",
+        "3,Gamma,300",  # row 6 -> dup of row 5 (EXACT-002)
+        "4,Delta,400",
+        "5,Epsilon,",   # row 8 -> missing price after dropped rows!
+    ]
+    raw_csv = ("\n".join(rows) + "\n").encode("utf-8")
+
+    up = client.post("/api/datasets/upload", files={"file": ("orders.csv", io.BytesIO(raw_csv), "text/csv")})
+    assert up.status_code == 201
+    dataset_id = up.json()["dataset"]["id"]
+
+    start = client.post(f"/api/datasets/{dataset_id}/analyze")
+    assert start.status_code == 202
+    run_id = start.json()["run"]["id"]
+
+    res1 = client.get(f"/api/analysis/{run_id}/results").json()
+    dup_suggs = sorted(
+        [s for s in res1["suggestions"] if s["issue_category"] == "duplicate"],
+        key=lambda x: x["evidence"]["group_id"],
+    )
+    missing_suggs = [s for s in res1["suggestions"] if s["issue_category"] == "missing_value"]
+    assert len(dup_suggs) == 2
+    assert len(missing_suggs) == 1
+
+    # Batch 1: Approve & apply ONLY EXACT-001 (drops rows 3 & 4 -> 8 rows become 6 rows)
+    assert client.post(f"/api/suggestions/{dup_suggs[0]['id']}/decision", json={"decision": "approved"}).status_code == 200
+    apply1 = client.post(f"/api/analysis/{run_id}/apply-corrections")
+    assert apply1.status_code == 200
+    exp1 = apply1.json()["cleaned_export"]
+    assert exp1["total_rows"] == 6
+    dv1 = exp1["validation_report"]["duplicate_validation"]
+    assert dv1["resolved_duplicate_groups"] == 1
+    assert dv1["resolved_duplicate_rows"] == 2
+    assert dv1["remaining_exact_duplicate_groups"] == 1
+    assert dv1["remaining_exact_duplicate_rows"] == 1
+
+    # Batch 2: Approve & apply missing price at original row 8 (now shifted to row 6!)
+    assert client.post(f"/api/suggestions/{missing_suggs[0]['id']}/decision", json={"decision": "approved"}).status_code == 200
+    apply2 = client.post(f"/api/analysis/{run_id}/apply-corrections")
+    assert apply2.status_code == 200
+    exp2 = apply2.json()["cleaned_export"]
+    assert exp2["total_rows"] == 6
+    df_clean = pd.read_csv(next(cleaned_dir.glob("*.csv")))
+    assert not df_clean["price"].isna().any()
+
+    # Re-analyze cleaned dataset -> must detect the 1 remaining duplicate group (even though sequential ID is EXACT-001!)
+    re_res = client.post(f"/api/analysis/{run_id}/reanalyze-cleaned", params={"export_id": exp2["id"]})
+    assert re_res.status_code == 202
+    run2_id = re_res.json()["run"]["id"]
+    res2 = client.get(f"/api/analysis/{run2_id}/results").json()
+    dup_suggs_2 = [s for s in res2["suggestions"] if s["issue_category"] == "duplicate"]
+    assert len(dup_suggs_2) == 1
+    assert dup_suggs_2[0]["evidence"]["group_id"] == "EXACT-001"
+    assert sorted(dup_suggs_2[0]["evidence"]["row_numbers"]) == [3, 4]

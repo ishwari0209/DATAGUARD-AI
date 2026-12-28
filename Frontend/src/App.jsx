@@ -24,7 +24,6 @@ import AudioDatasetPreviewPage from './pages/AudioDatasetPreviewPage';
 import AudioAnalysisDashboardPage from './pages/AudioAnalysisDashboardPage';
 import ConversationDatasetPreviewPage from './pages/ConversationDatasetPreviewPage';
 import ConversationAnalysisDashboardPage from './pages/ConversationAnalysisDashboardPage';
-import ComingSoonPage from './pages/ComingSoonPage';
 
 export default function App() {
   return (
@@ -210,17 +209,7 @@ export default function App() {
                   </ProtectedRoute>
                 }
               />
-              <Route
-                path="/settings"
-                element={
-                  <ProtectedRoute>
-                    <ComingSoonPage
-                      title="Workspace Settings"
-                      description="Team access controls, custom threshold policies, and notification preferences."
-                    />
-                  </ProtectedRoute>
-                }
-              />
+              
 
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>

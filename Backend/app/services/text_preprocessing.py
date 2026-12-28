@@ -346,9 +346,20 @@ def _parse_txt(raw_text: str) -> Tuple[List[str], List[Dict[str, Any]], List[Dic
     return available_columns, rows, []
 
 
-def _parse_csv(raw_text: str) -> Tuple[List[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
+def _parse_csv(
+    raw_text: str,
+    explicit_delimiter: Optional[str] = None,
+) -> Tuple[List[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    from app.utils.validators import detect_csv_delimiter_from_text
+
+    det = detect_csv_delimiter_from_text(raw_text, explicit_delimiter=explicit_delimiter)
     stream = io.StringIO(raw_text, newline="")
-    reader = csv.DictReader(stream)
+    reader = csv.DictReader(
+        stream,
+        delimiter=det.delimiter,
+        quotechar='"',
+        doublequote=True,
+    )
     fieldnames = [f for f in (reader.fieldnames or []) if f is not None]
     rows: List[Dict[str, Any]] = []
     malformed: List[Dict[str, Any]] = []
@@ -567,6 +578,7 @@ def preprocess_text_bytes(
     file_type: str,
     selected_text_column: Optional[str] = None,
     selected_label_column: Optional[str] = None,
+    explicit_delimiter: Optional[str] = None,
 ) -> PreprocessedTextDataset:
     """Decode and parse TXT/CSV/JSON/JSONL bytes while keeping original text intact."""
     ext = file_type.lower().lstrip(".")
@@ -578,7 +590,10 @@ def preprocess_text_bytes(
     if ext == "txt":
         available_columns, raw_rows, malformed_records = _parse_txt(decoded_text)
     elif ext == "csv":
-        available_columns, raw_rows, malformed_records = _parse_csv(decoded_text)
+        available_columns, raw_rows, malformed_records = _parse_csv(
+            decoded_text,
+            explicit_delimiter=explicit_delimiter,
+        )
     elif ext == "json":
         available_columns, raw_rows, malformed_records = _parse_json(decoded_text)
     else:

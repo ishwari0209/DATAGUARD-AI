@@ -24,6 +24,7 @@ from app.agents.conversational.conversational_supervisor import (
     initial_pipeline_stages,
     run_conversational_detection_pipeline,
 )
+from app.evaluation.efficiency_metrics import track_pipeline_resources
 from app.models.conversation_dataset import (
     ConversationAnalysisRun,
     ConversationCleanedExport,
@@ -199,14 +200,15 @@ def execute_conversation_analysis_run(
             },
         )
 
-        pipeline_out = run_conversational_detection_pipeline(
-            preprocessed=preprocessed,
-            config=run_config,
-            progress_callback=_on_progress,
-            skip_correction_agent=False,
-            initial_stages=stages,
-            started_perf=started_perf,
-        )
+        with track_pipeline_resources() as exec_telemetry:
+            pipeline_out = run_conversational_detection_pipeline(
+                preprocessed=preprocessed,
+                config=run_config,
+                progress_callback=_on_progress,
+                skip_correction_agent=False,
+                initial_stages=stages,
+                started_perf=started_perf,
+            )
         issues_payload = pipeline_out["issues"]
         suggestions_payload = pipeline_out["suggestions"]
         summary_report = dict(pipeline_out["summary_report"] or {})
@@ -225,6 +227,11 @@ def execute_conversation_analysis_run(
             "exports": {},
         }
         summary_report["correction_history"] = []
+        summary_report["execution_metrics"] = {
+            "wall_clock_ms": exec_telemetry.get("wall_clock_ms"),
+            "heap_memory_mb": exec_telemetry.get("heap_memory_mb"),
+            "process_memory_mb": exec_telemetry.get("process_memory_mb"),
+        }
 
         with session_factory() as db:
             run = db.query(ConversationAnalysisRun).filter(ConversationAnalysisRun.id == run_id).first()

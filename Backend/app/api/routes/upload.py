@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from typing import Optional
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -20,6 +22,7 @@ router = APIRouter(prefix="/datasets", tags=["Dataset Upload"])
 )
 async def upload_dataset(
     file: UploadFile = File(...),
+    delimiter: Optional[str] = Form(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> DatasetUploadResponse:
@@ -58,6 +61,8 @@ async def upload_dataset(
         max_bytes=max_bytes,
         max_mb=settings.MAX_UPLOAD_SIZE_MB,
         preview_limit=settings.PREVIEW_MAX_ROWS,
+        explicit_delimiter=delimiter,
+        reject_ambiguous_delimiter=True,
     )
 
     stored_filename, relative_path = save_validated_file(
@@ -71,6 +76,7 @@ async def upload_dataset(
         stored_filename=stored_filename,
         file_path=relative_path,
         file_type=profiled.file_type,
+        csv_delimiter=profiled.csv_delimiter,
         file_size=profiled.file_size,
         total_rows=profiled.total_rows,
         total_columns=profiled.total_columns,
@@ -95,4 +101,6 @@ async def upload_dataset(
         columns=profiled.columns,
         preview_row_count=len(profiled.preview_rows),
         rows=profiled.preview_rows,
+        csv_delimiter=profiled.csv_delimiter,
+        csv_delimiter_label=profiled.csv_delimiter_label,
     )

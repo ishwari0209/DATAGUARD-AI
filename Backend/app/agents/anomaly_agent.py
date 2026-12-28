@@ -17,6 +17,9 @@ without creating duplicate correction suggestions or auto-replacing extremes.
 
 from __future__ import annotations
 
+import math
+import re
+from collections import Counter
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
@@ -25,8 +28,17 @@ from sklearn.ensemble import IsolationForest
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler
 
-from app.agents.column_classifier import classify_all_columns, is_missing_mask
+from app.agents.column_classifier import classify_all_columns, is_missing_mask, is_structured_identifier_value
 from app.core.config import get_settings
+
+_NON_DOMAIN_CATEGORICAL_HINT = re.compile(
+    r"(^|_)(name|first_name|last_name|full_name|employee_name|customer_name|user_name|username|title|description|comment|comments|note|notes|address|street|url|link|path)($|_)",
+    re.IGNORECASE,
+)
+_CAT_JUNK_TOKENS = frozenset(
+    {"?", "??", "???", "unknown", "unk", "invalid", "err", "error", "tbd", "xxx", "---", "...", "placeholder", "#n/a", "#value!", "#ref!"}
+)
+_CAT_SYMBOL_JUNK_RE = re.compile(r"^[\?\!\*\#\-\._~]+$")
 
 DEFAULT_THRESHOLDS: Dict[str, Any] = {
     "symmetric_skew_max": 0.5,
@@ -300,12 +312,33 @@ def _classify_anomaly_severity(robust_z: float, decision_score: Optional[float] 
     return "Low"
 
 
+def _extract_invalid_cells(
+    invalid_report: Optional[Dict[str, Any]],
+) -> Tuple[Set[Tuple[int, str]], Dict[str, Set[int]]]:
+    cells: Set[Tuple[int, str]] = set()
+    by_col: Dict[str, Set[int]] = {}
+    for item in (invalid_report or {}).get("invalid_findings", []) or []:
+        col = item.get("column_name")
+        row_num = item.get("row_number")
+        if col is None or row_num is None:
+            continue
+        try:
+            r_int = int(row_num)
+        except (TypeError, ValueError):
+            continue
+        c_str = str(col)
+        cells.add((r_int, c_str))
+        by_col.setdefault(c_str, set()).add(r_int)
+    return cells, by_col
+
+
 def run_anomaly_agent(
     df: pd.DataFrame,
     contamination: Optional[Any] = None,
     parent_anomaly_keys: Optional[List[Dict[str, Any]]] = None,
     corrected_cells_history: Optional[List[Dict[str, Any]]] = None,
     thresholds: Optional[Dict[str, Any]] = None,
+    invalid_report: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Adaptive Anomaly Detection Agent:
@@ -334,7 +367,14 @@ def run_anomaly_agent(
         if entry.get("action_type") == "impute_value" and entry.get("column") and entry.get("row_number"):
             imputed_rows_by_col.setdefault(str(entry["column"]), set()).add(int(entry["row_number"]))
 
+    # Exclude confirmed rule/type/domain invalid cells so they do not skew reference stats
+    # or produce duplicate statistical anomaly findings for the same cell.
+    invalid_cells_set, invalid_rows_by_col = _extract_invalid_cells(invalid_report)
+
     eligible_cols: List[str] = []
+    categorical_eligible_cols: List[str] = []
+    categorical_profiles: Dict[str, Dict[str, Any]] = {}
+    categorical_rows_map: Dict[str, List[Tuple[int, str]]] = {}
     excluded_columns: List[Dict[str, Any]] = []
     column_profiles: Dict[str, Dict[str, Any]] = {}
     column_distributions: Dict[str, Dict[str, Any]] = {}
@@ -345,13 +385,75 @@ def run_anomaly_agent(
         cls = col_classifications[col_name]
         sem_type = cls["semantic_type"]
 
-        # 1. Semantic type exclusion
+        # 1. Semantic type & low-confidence ambiguity exclusion
         if sem_type != "Numerical":
+            if (
+                sem_type == "Categorical"
+                and not (cls.get("is_ambiguous") and float(cls.get("confidence", 1.0)) < 0.70)
+                and not _NON_DOMAIN_CATEGORICAL_HINT.search(col_name)
+            ):
+                raw_cat_s = work_df[col]
+                cat_miss = is_missing_mask(raw_cat_s)
+                cat_rows: List[Tuple[int, str]] = []
+                for idx in range(len(work_df)):
+                    if cat_miss.iloc[idx]:
+                        continue
+                    r_num = idx + 1
+                    if (r_num, col_name) in invalid_cells_set:
+                        continue
+                    s_val = str(raw_cat_s.iloc[idx]).strip()
+                    if (
+                        not s_val
+                        or s_val.lower() in _CAT_JUNK_TOKENS
+                        or _CAT_SYMBOL_JUNK_RE.match(s_val)
+                        or is_structured_identifier_value(s_val)
+                    ):
+                        continue
+                    cat_rows.append((r_num, s_val))
+                n_cat = len(cat_rows)
+                if n_cat >= 25:
+                    cat_counts = Counter(v for _, v in cat_rows)
+                    core_cats = sorted(v for v, c in cat_counts.items() if c >= max(3, int(0.03 * n_cat)))
+                    core_cov = sum(cat_counts[v] for v in core_cats) / max(1, n_cat)
+                    if 2 <= len(core_cats) <= 12 and core_cov >= 0.96:
+                        top_mode = max(core_cats, key=lambda c: cat_counts[c])
+                        mode_share = cat_counts[top_mode] / max(1, sum(cat_counts[c] for c in core_cats))
+                        categorical_eligible_cols.append(col_name)
+                        categorical_rows_map[col_name] = cat_rows
+                        categorical_profiles[col_name] = {
+                            "column": col_name,
+                            "semantic_type": "Categorical",
+                            "valid_count": n_cat,
+                            "unique_count": len(cat_counts),
+                            "core_categories": core_cats,
+                            "core_coverage_pct": round(core_cov * 100.0, 2),
+                            "top_category": top_mode,
+                            "top_category_share": round(mode_share, 3),
+                            "selected_method": "Frequency Rarity",
+                            "distribution_type": f"Categorical ({len(core_cats)} dominant core levels, {round(core_cov * 100.0, 1)}% coverage)",
+                        }
+                        continue
             excluded_columns.append(
                 {
                     "column": col_name,
                     "semantic_type": sem_type,
-                    "reason": f"{sem_type} column excluded from numerical outlier analysis.",
+                    "classification_confidence": cls.get("confidence", 0.9),
+                    "reason": cls.get("classification_reason") or f"{sem_type} column excluded from numerical outlier analysis.",
+                }
+            )
+            continue
+
+        if cls.get("is_ambiguous") and float(cls.get("confidence", 1.0)) < 0.70:
+            excluded_columns.append(
+                {
+                    "column": col_name,
+                    "semantic_type": sem_type,
+                    "classification_confidence": cls.get("confidence"),
+                    "is_ambiguous": True,
+                    "reason": (
+                        cls.get("ambiguity_reason")
+                        or f"Ambiguous low-confidence column '{col_name}' excluded from automated numerical anomaly detection."
+                    ),
                 }
             )
             continue
@@ -366,9 +468,16 @@ def run_anomaly_agent(
         is_mixed = non_numeric_count > 0 or bool(cls.get("is_mixed_type", False))
 
         imputed_row_set = imputed_rows_by_col.get(col_name, set())
+        invalid_row_set = invalid_rows_by_col.get(col_name, set())
         excluded_imp_idx = {r - 1 for r in imputed_row_set}
-        genuine = valid_num[~valid_num.index.isin(excluded_imp_idx)] if excluded_imp_idx else valid_num
-        excluded_imputed_count = int(len(valid_num) - len(genuine))
+        excluded_inv_idx = {r - 1 for r in invalid_row_set}
+        excluded_ref_idx = excluded_imp_idx | excluded_inv_idx
+        genuine = valid_num[~valid_num.index.isin(excluded_ref_idx)] if excluded_ref_idx else valid_num
+        if len(genuine) < min_sample_size and excluded_inv_idx:
+            genuine_imp_only = valid_num[~valid_num.index.isin(excluded_imp_idx)] if excluded_imp_idx else valid_num
+            if len(genuine_imp_only) >= min_sample_size:
+                genuine = genuine_imp_only
+        excluded_imputed_count = int(len(valid_num[valid_num.index.isin(excluded_imp_idx)])) if excluded_imp_idx else 0
 
         # 2. Constant / insufficient observation checks
         if len(genuine) < min_sample_size:
@@ -446,9 +555,11 @@ def run_anomaly_agent(
         "thresholds": eff_thresholds,
     }
 
-    if total_rows < min_sample_size or not eligible_cols:
+    if total_rows < min_sample_size or (not eligible_cols and not categorical_eligible_cols):
         return {
             "analyzed_columns": eligible_cols,
+            "categorical_analyzed_columns": categorical_eligible_cols,
+            "categorical_profiles": categorical_profiles,
             "excluded_columns": excluded_columns,
             "column_profiles": column_profiles,
             "column_distributions": column_distributions,
@@ -462,7 +573,7 @@ def run_anomaly_agent(
             "model_config": model_config,
             "findings": [],
             "summary": (
-                f"Skipped anomaly detection: insufficient eligible numerical columns or rows "
+                f"Skipped anomaly detection: insufficient eligible numerical or frequency-analyzable columns "
                 f"(requires >= {min_sample_size} genuine observations)."
             ),
         }
@@ -484,6 +595,8 @@ def run_anomaly_agent(
 
         flagged_rows = method_results.get(primary_method, {})
         for row_num, det_info in flagged_rows.items():
+            if (int(row_num), col_name) in invalid_cells_set:
+                continue
             raw_val = float(g_series.loc[row_num - 1])
             observed_val = _clean_num(raw_val)
             other_methods = [
@@ -531,21 +644,28 @@ def run_anomaly_agent(
                 errors="coerce",
             )
             all_num_frame[col_name] = parsed_all
-            imp_set = imputed_rows_by_col.get(col_name, set())
-            if imp_set:
-                fit_idx_excl = {r - 1 for r in imp_set}
+            excl_rows = imputed_rows_by_col.get(col_name, set()) | invalid_rows_by_col.get(col_name, set())
+            if excl_rows:
+                fit_idx_excl = {r - 1 for r in excl_rows}
                 genuine_fit_mask = genuine_fit_mask & ~work_df.index.isin(fit_idx_excl)
 
         fit_frame = all_num_frame[genuine_fit_mask]
         if len(fit_frame) < min_sample_size:
             fit_frame = all_num_frame
 
+        # Mask confirmed invalid cells before IF scoring so one rule-violating value
+        # (e.g. negative salary) does not distort IF distance and implicate neighbor columns.
+        score_num_frame = all_num_frame.copy()
+        for r_inv, c_inv in invalid_cells_set:
+            if c_inv in score_num_frame.columns and 1 <= r_inv <= len(score_num_frame):
+                score_num_frame.iloc[r_inv - 1, score_num_frame.columns.get_loc(c_inv)] = np.nan
+
         imputer = SimpleImputer(strategy="median")
         fit_imputed = imputer.fit_transform(fit_frame)
         scaler = StandardScaler()
         fit_scaled = scaler.fit_transform(fit_imputed)
 
-        score_imputed = imputer.transform(all_num_frame)
+        score_imputed = imputer.transform(score_num_frame)
         score_scaled = scaler.transform(score_imputed)
 
         model = IsolationForest(
@@ -571,6 +691,7 @@ def run_anomaly_agent(
                 for c in eligible_cols
                 if pd.notna(all_num_frame.iloc[idx][c])
                 and row_num not in imputed_rows_by_col.get(c, set())
+                and (row_num, c) not in invalid_cells_set
             ]
             if not non_null_genuine_cols:
                 continue
@@ -634,6 +755,61 @@ def run_anomaly_agent(
                 "category": "Statistical anomaly",
             }
 
+    # STEP 3: Frequency-Based Rarity for Eligible Dominated Categorical Columns
+    for col_name in categorical_eligible_cols:
+        cat_rows = categorical_rows_map[col_name]
+        c_prof = categorical_profiles[col_name]
+        n_cat = int(c_prof["valid_count"])
+        core_set = set(c_prof["core_categories"])
+        core_cov = float(c_prof["core_coverage_pct"])
+        top_cat = c_prof["top_category"]
+        mode_share = float(c_prof["top_category_share"])
+        cat_counts = Counter(v for _, v in cat_rows)
+        max_core_freq = max((cat_counts[c] for c in core_set), default=1)
+        core_lower_alpha = {re.sub(r"[^a-z0-9]", "", c.lower()) for c in core_set}
+        rare_cap = min(2, max(1, int(0.025 * n_cat)))
+
+        for row_num, raw_s in cat_rows:
+            if raw_s in core_set:
+                continue
+            v_freq = int(cat_counts[raw_s])
+            share = v_freq / max(1, n_cat)
+            if v_freq > rare_cap or share > 0.025:
+                continue
+            # Punctuation/case-noise around core labels belongs to validity/formatting checks, not rarity
+            stripped_alpha = re.sub(r"[^a-z0-9]", "", raw_s.lower())
+            if stripped_alpha and stripped_alpha in core_lower_alpha:
+                continue
+            key = (row_num, col_name)
+            if key in obs_registry or key in invalid_cells_set:
+                continue
+            rarity_score = round(1.0 - share, 4)
+            log_ratio = round(math.log1p(max_core_freq / max(1, v_freq)), 2)
+            severity = "Medium" if (v_freq == 1 and core_cov >= 98.0) else "Low"
+            is_new = bool(parent_anomaly_keys is not None and (col_name, str(raw_s)) not in parent_key_set)
+            obs_registry[key] = {
+                "row_number": row_num,
+                "column_name": col_name,
+                "suspicious_value": raw_s,
+                "selected_method": "Frequency Rarity",
+                "distribution_type": c_prof["distribution_type"],
+                "method_selection_reason": (
+                    f"Frequency-based categorical rarity detected '{raw_s}' occurring {v_freq}/{n_cat} "
+                    f"time(s) ({round(share * 100.0, 2)}%) while core categories {c_prof['core_categories']} account for {core_cov}%."
+                ),
+                "other_methods_flagged": [],
+                "applicable_bounds": f"count={v_freq}/{n_cat} ({round(share * 100.0, 2)}%); core coverage={core_cov}%",
+                "anomaly_score": rarity_score,
+                "robust_z_score": log_ratio,
+                "severity": severity,
+                "low_statistical_confidence": n_cat < 40,
+                "newly_discovered": is_new,
+                "category": "Statistical anomaly",
+                "optional_statistical_estimate": top_cat if mode_share >= 0.55 else None,
+                "optional_estimate_share": round(mode_share, 3) if mode_share >= 0.55 else None,
+                "core_categories": c_prof["core_categories"],
+            }
+
     anomalies = sorted(obs_registry.values(), key=lambda item: (item["row_number"], item["column_name"]))[:100]
     newly_discovered = [a for a in anomalies if a["newly_discovered"]]
     findings: List[Dict[str, Any]] = []
@@ -687,6 +863,8 @@ def run_anomaly_agent(
     total_flagged = len(anomalies)
     return {
         "analyzed_columns": eligible_cols,
+        "categorical_analyzed_columns": categorical_eligible_cols,
+        "categorical_profiles": categorical_profiles,
         "excluded_columns": excluded_columns,
         "column_profiles": column_profiles,
         "column_distributions": column_distributions,
@@ -700,10 +878,13 @@ def run_anomaly_agent(
         "model_config": model_config,
         "findings": findings,
         "summary": (
-            f"Profiled {len(eligible_cols)} eligible numerical column(s) ({len(excluded_columns)} excluded); "
-            f"flagged {total_flagged} statistical anomaly observation(s) across "
+            f"Profiled {len(eligible_cols)} numerical & {len(categorical_eligible_cols)} categorical column(s) "
+            f"({len(excluded_columns)} excluded); flagged {total_flagged} statistical anomaly observation(s) across "
             f"{len(findings_by_method)} adaptive detection method(s) for manual verification."
             if total_flagged > 0
-            else f"Profiled {len(eligible_cols)} eligible numerical column(s); no statistical outliers exceeded configured thresholds."
+            else (
+                f"Profiled {len(eligible_cols)} numerical & {len(categorical_eligible_cols)} categorical column(s); "
+                "no statistical outliers exceeded configured thresholds."
+            )
         ),
     }

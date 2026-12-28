@@ -1,4 +1,5 @@
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
@@ -7,6 +8,7 @@ import pandas as pd
 from langgraph.graph import END, START, StateGraph
 
 from app.agents.anomaly_agent import run_anomaly_agent
+from app.agents.column_classifier import classify_all_columns
 from app.agents.data_correction_agent import run_data_correction_agent
 from app.agents.duplicate_agent import run_duplicate_agent
 from app.agents.invalid_value_agent import run_invalid_value_agent
@@ -53,12 +55,15 @@ def _missing_value_node(state: AnalysisState) -> Dict[str, Any]:
     _emit_progress(state, "missing_value_agent", agent_states)
 
     df = _get_df(state)
-    report = run_missing_value_agent(df)
+    t0 = time.perf_counter()
+    report = run_missing_value_agent(df, duplicate_report=state.get("duplicate_report"))
+    dur_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
     agent_states["missing_value"] = {
         "status": "completed",
         "message": "Missing value profiling finished.",
         "summary": report["summary"],
+        "duration_ms": dur_ms,
         "updated_at": _now_iso(),
     }
     _emit_progress(state, "missing_value_agent", agent_states)
@@ -80,17 +85,20 @@ def _duplicate_node(state: AnalysisState) -> Dict[str, Any]:
     _emit_progress(state, "duplicate_agent", agent_states)
 
     df = _get_df(state)
+    t0 = time.perf_counter()
     report = run_duplicate_agent(
         df,
         duplicate_columns=state.get("duplicate_columns"),
         composite_columns=state.get("composite_key_columns"),
         similarity_threshold=float(state.get("similarity_threshold", 0.85)),
     )
+    dur_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
     agent_states["duplicate"] = {
         "status": "completed",
         "message": "Duplicate detection finished.",
         "summary": report["summary"],
+        "duration_ms": dur_ms,
         "updated_at": _now_iso(),
     }
     _emit_progress(state, "duplicate_agent", agent_states)
@@ -112,16 +120,20 @@ def _invalid_value_node(state: AnalysisState) -> Dict[str, Any]:
     _emit_progress(state, "invalid_value_agent", agent_states)
 
     df = _get_df(state)
+    t0 = time.perf_counter()
     report = run_invalid_value_agent(
         df,
         validation_rules=state.get("validation_rules"),
         corrected_cells_history=state.get("corrected_cells_history", []),
+        duplicate_report=state.get("duplicate_report"),
     )
+    dur_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
     agent_states["invalid_value"] = {
         "status": "completed",
         "message": "Domain and rule validation finished.",
         "summary": report["summary"],
+        "duration_ms": dur_ms,
         "updated_at": _now_iso(),
     }
     _emit_progress(state, "invalid_value_agent", agent_states)
@@ -143,18 +155,22 @@ def _anomaly_node(state: AnalysisState) -> Dict[str, Any]:
     _emit_progress(state, "anomaly_agent", agent_states)
 
     df = _get_df(state)
+    t0 = time.perf_counter()
     parent_keys = state.get("parent_anomaly_keys")
     report = run_anomaly_agent(
         df,
         parent_anomaly_keys=parent_keys if state.get("run_mode") == "explicit_reanalysis" else None,
         corrected_cells_history=state.get("corrected_cells_history", []),
         thresholds=state.get("anomaly_thresholds"),
+        invalid_report=state.get("invalid_report"),
     )
+    dur_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
     agent_states["anomaly"] = {
         "status": "completed",
         "message": "Isolation Forest anomaly scan finished.",
         "summary": report["summary"],
+        "duration_ms": dur_ms,
         "updated_at": _now_iso(),
     }
     _emit_progress(state, "anomaly_agent", agent_states)
@@ -176,6 +192,7 @@ def _correction_node(state: AnalysisState) -> Dict[str, Any]:
     _emit_progress(state, "data_correction_agent", agent_states)
 
     df = _get_df(state)
+    t0 = time.perf_counter()
     correction_out = run_data_correction_agent(
         df=df,
         filename=state.get("filename", "dataset"),
@@ -185,11 +202,13 @@ def _correction_node(state: AnalysisState) -> Dict[str, Any]:
         invalid_report=state.get("invalid_report"),
         corrected_cells_history=state.get("corrected_cells_history", []),
     )
+    dur_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
     agent_states["data_correction"] = {
         "status": "completed",
         "message": "Correction proposals prepared for human review.",
         "summary": correction_out["summary"],
+        "duration_ms": dur_ms,
         "updated_at": _now_iso(),
     }
     _emit_progress(state, "data_correction_agent", agent_states)
@@ -227,11 +246,22 @@ def _supervisor_node(state: AnalysisState) -> Dict[str, Any]:
     consistency_meta = state.get("consistency_metrics", {})
     suggestions = state.get("correction_suggestions", [])
 
+    confirmed_invalid_cells = {
+        (f.get("row_number"), str(f.get("column_name")))
+        for f in invalid_report.get("invalid_findings", [])
+        if f.get("row_number") is not None and f.get("column_name") is not None
+    }
+    deduped_anomaly_findings = [
+        f
+        for f in anomaly_report.get("findings", [])
+        if (f.get("row_number"), str(f.get("column_name"))) not in confirmed_invalid_cells
+    ]
+
     combined_findings: List[Dict[str, Any]] = []
     combined_findings.extend(missing_report.get("findings", []))
     combined_findings.extend(duplicate_report.get("findings", []))
     combined_findings.extend(invalid_report.get("findings", []))
-    combined_findings.extend(anomaly_report.get("findings", []))
+    combined_findings.extend(deduped_anomaly_findings)
     combined_findings.extend(consistency_meta.get("extra_findings", []))
 
     scored = compute_quality_scores(
@@ -260,6 +290,8 @@ def _supervisor_node(state: AnalysisState) -> Dict[str, Any]:
         f"{len(suggestions)} correction suggestion(s) await explicit user review."
     )
 
+    col_classifications = missing_report.get("column_semantics") or classify_all_columns(df)
+
     unified_report = {
         "executive_summary": exec_summary,
         "dataset_version": state.get("dataset_version", "v1 (Original)"),
@@ -268,6 +300,7 @@ def _supervisor_node(state: AnalysisState) -> Dict[str, Any]:
         "gemini_status": consistency_meta.get("gemini_status", "not_configured"),
         "potential_improvements": consistency_meta.get("potential_improvements", []),
         "semantic_inconsistencies": consistency_meta.get("semantic_inconsistencies", []),
+        "column_classifications": col_classifications,
         "total_issues": total_issues,
         "affected_rows": affected_rows_count,
         "column_quality": scored["column_quality"],
@@ -294,6 +327,8 @@ def _supervisor_node(state: AnalysisState) -> Dict[str, Any]:
         },
         "anomaly_overview": {
             "analyzed_columns": anomaly_report.get("analyzed_columns", []),
+            "categorical_analyzed_columns": anomaly_report.get("categorical_analyzed_columns", []),
+            "categorical_profiles": anomaly_report.get("categorical_profiles", {}),
             "excluded_columns": anomaly_report.get("excluded_columns", []),
             "column_profiles": anomaly_report.get("column_profiles", {}),
             "findings_by_method": anomaly_report.get("findings_by_method", {}),
@@ -301,6 +336,7 @@ def _supervisor_node(state: AnalysisState) -> Dict[str, Any]:
         },
         "invalid_overview": {
             "total_invalid_values": invalid_report.get("total_invalid_values", 0),
+            "classification_counts": invalid_report.get("classification_counts", {"invalid": 0, "uncertain": 0}),
             "summary_by_category": invalid_report.get("summary_by_category", {}),
             "rule_config_used": invalid_report.get("rule_config_used", {}),
             "available_columns": [str(c) for c in df.columns],
@@ -342,9 +378,9 @@ def build_supervisor_graph():
     builder.add_node("data_correction_agent", _correction_node)
     builder.add_node("supervisor_agent", _supervisor_node)
 
-    builder.add_edge(START, "missing_value_agent")
-    builder.add_edge("missing_value_agent", "duplicate_agent")
-    builder.add_edge("duplicate_agent", "invalid_value_agent")
+    builder.add_edge(START, "duplicate_agent")
+    builder.add_edge("duplicate_agent", "missing_value_agent")
+    builder.add_edge("missing_value_agent", "invalid_value_agent")
     builder.add_edge("invalid_value_agent", "anomaly_agent")
     builder.add_edge("anomaly_agent", "data_correction_agent")
     builder.add_edge("data_correction_agent", "supervisor_agent")

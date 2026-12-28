@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import ConfirmModal from '../common/ConfirmModal';
+import PostCorrectionValidationCard from './PostCorrectionValidationCard';
 
 const STATUS_META = {
   pending: {
@@ -25,11 +26,15 @@ const STATUS_META = {
     pill: 'bg-amber-50 text-amber-800 ring-amber-200',
   },
   verified: {
-    label: 'Verified (Legitimate)',
+    label: 'Verified Legitimate',
+    pill: 'bg-teal-50 text-teal-800 ring-teal-200',
+  },
+  verified_legitimate: {
+    label: 'Verified Legitimate',
     pill: 'bg-teal-50 text-teal-800 ring-teal-200',
   },
   dismissed: {
-    label: 'Dismissed (False Positive)',
+    label: 'Dismissed Alert (False Positive)',
     pill: 'bg-slate-100 text-slate-700 ring-slate-300',
   },
   correction_proposed: {
@@ -55,6 +60,7 @@ const METHOD_BADGE = {
   'Modified Z-Score': 'bg-indigo-50 text-indigo-800 ring-indigo-200',
   IQR: 'bg-violet-50 text-violet-800 ring-violet-200',
   'Isolation Forest': 'bg-amber-50 text-amber-800 ring-amber-200',
+  'Frequency Rarity': 'bg-teal-50 text-teal-800 ring-teal-200',
 };
 
 export default function AnomaliesTabPanel({
@@ -62,10 +68,13 @@ export default function AnomaliesTabPanel({
   anomalyOverview = {},
   modelConfig = {},
   cleanedExports = [],
+  applying = false,
+  onApplyChanges,
   onAnomalyAction,
   onApplyAnomalyCorrection,
   onBulkAnomalyAction,
   onRescanAnomalies,
+  onDownloadCleaned,
   onReanalyzeCleaned,
   reanalyzing = false,
 }) {
@@ -113,6 +122,11 @@ export default function AnomaliesTabPanel({
     return Object.values(profMap);
   }, [anomalyOverview]);
 
+  const catProfilesList = useMemo(() => {
+    const catMap = anomalyOverview?.categorical_profiles || {};
+    return Object.values(catMap);
+  }, [anomalyOverview]);
+
   const excludedList = useMemo(
     () => anomalyOverview?.excluded_columns || [],
     [anomalyOverview]
@@ -130,8 +144,12 @@ export default function AnomaliesTabPanel({
   }, [anomalySuggs]);
 
   const counts = useMemo(() => {
+    const isVerified = (s) =>
+      s.status === 'verified' ||
+      s.status === 'verified_legitimate' ||
+      s.review_status === 'verified_legitimate';
     const pending = anomalySuggs.filter((s) => s.status === 'pending').length;
-    const verified = anomalySuggs.filter((s) => s.status === 'verified').length;
+    const verified = anomalySuggs.filter(isVerified).length;
     const dismissed = anomalySuggs.filter(
       (s) => s.status === 'dismissed' || s.status === 'rejected'
     ).length;
@@ -152,10 +170,63 @@ export default function AnomaliesTabPanel({
     };
   }, [anomalySuggs, profilesList, excludedList, anomalyOverview]);
 
+  const applyState = useMemo(() => {
+    const latestExport = cleanedExports?.[0] || null;
+    const report = latestExport?.validation_report || null;
+    const isVerified = (s) =>
+      s.status === 'verified' ||
+      s.status === 'verified_legitimate' ||
+      s.review_status === 'verified_legitimate';
+
+    const currentVerifiedKeys = new Set(
+      anomalySuggs.filter(isVerified).map((s) => `${s.row_number}:${s.target_column}`)
+    );
+    const currentDismissedKeys = new Set(
+      anomalySuggs
+        .filter((s) => s.status === 'dismissed' || s.status === 'rejected')
+        .map((s) => `${s.row_number}:${s.target_column}`)
+    );
+
+    const exportedVerifiedKeys = new Set(
+      (report?.verified_legitimate || []).map((v) => `${v.row_number}:${v.column_name}`)
+    );
+    const exportedDismissedKeys = new Set(
+      (report?.dismissed_alerts || []).map((d) => `${d.row_number}:${d.column_name}`)
+    );
+
+    const setsEqual = (a, b) =>
+      a.size === b.size && Array.from(a).every((item) => b.has(item));
+
+    const reviewCount = currentVerifiedKeys.size + currentDismissedKeys.size;
+    const hasUnappliedReviews =
+      reviewCount > 0 &&
+      (!latestExport ||
+        !setsEqual(currentVerifiedKeys, exportedVerifiedKeys) ||
+        !setsEqual(currentDismissedKeys, exportedDismissedKeys));
+
+    const hasApplicableChanges = counts.approved > 0 || hasUnappliedReviews;
+
+    return {
+      approvedCount: counts.approved,
+      verifiedCount: currentVerifiedKeys.size,
+      dismissedCount: currentDismissedKeys.size,
+      reviewCount,
+      hasUnappliedReviews,
+      hasApplicableChanges,
+    };
+  }, [anomalySuggs, counts.approved, cleanedExports]);
+
   const filteredAnomalies = useMemo(() => {
     return anomalySuggs.filter((s) => {
       if (statusFilter === 'pending' && s.status !== 'pending') return false;
-      if (statusFilter === 'verified' && s.status !== 'verified') return false;
+      if (
+        statusFilter === 'verified' &&
+        s.status !== 'verified' &&
+        s.status !== 'verified_legitimate' &&
+        s.review_status !== 'verified_legitimate'
+      ) {
+        return false;
+      }
       if (
         statusFilter === 'dismissed' &&
         s.status !== 'dismissed' &&
@@ -301,6 +372,27 @@ export default function AnomaliesTabPanel({
     }
   };
 
+  const runApplyChanges = async () => {
+    if (!onApplyChanges || !applyState.hasApplicableChanges || applying) return;
+    setFeedback(null);
+    try {
+      const res = await onApplyChanges();
+      if (res) {
+        setFeedback({
+          type: 'success',
+          message:
+            res.message ||
+            'Applied anomaly changes and refreshed cleaned dataset & validation report.',
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err?.message || 'Unable to apply anomaly changes.',
+      });
+    }
+  };
+
   const handleRescan = async () => {
     if (!onRescanAnomalies) return;
     setRescanning(true);
@@ -341,6 +433,52 @@ export default function AnomaliesTabPanel({
           </div>
         ))}
       </div>
+
+      {/* Apply Changes Toolbar (consistent with Missing Values Apply Approved workflow) */}
+      <div className="flex flex-col justify-between gap-3 rounded-2xl border border-sky-200/80 bg-white/95 px-5 py-4 shadow-card sm:flex-row sm:items-center">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="font-bold text-[#101828]">Anomaly Actions Ready:</span>
+          <span className="inline-flex items-center rounded-full bg-emerald-50 px-2.5 py-0.5 font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-200">
+            {applyState.approvedCount} Approved
+          </span>
+          <span className="inline-flex items-center rounded-full bg-teal-50 px-2.5 py-0.5 font-semibold text-teal-800 ring-1 ring-inset ring-teal-200">
+            {applyState.verifiedCount} Verified
+          </span>
+          <span className="inline-flex items-center rounded-full bg-slate-100 px-2.5 py-0.5 font-semibold text-slate-700 ring-1 ring-inset ring-slate-300">
+            {applyState.dismissedCount} Dismissed
+          </span>
+          {counts.proposed > 0 && (
+            <span className="inline-flex items-center rounded-full bg-indigo-50 px-2.5 py-0.5 font-semibold text-indigo-800 ring-1 ring-inset ring-indigo-200">
+              {counts.proposed} Proposed (Needs Approval)
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          disabled={!applyState.hasApplicableChanges || applying || !onApplyChanges}
+          onClick={runApplyChanges}
+          className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition-all hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          <FileCheck2 className="h-4 w-4" />
+          {applying
+            ? 'Applying Changes...'
+            : applyState.approvedCount > 0
+              ? `Apply Changes (${applyState.approvedCount} Approved)`
+              : applyState.hasUnappliedReviews
+                ? `Apply Changes (${applyState.reviewCount} Reviewed)`
+                : 'Apply Changes'}
+        </button>
+      </div>
+
+      {cleanedExports.length > 0 && (
+        <PostCorrectionValidationCard
+          cleanedExport={cleanedExports[0]}
+          onDownloadCleaned={onDownloadCleaned}
+          onReanalyzeCleaned={onReanalyzeCleaned}
+          reanalyzing={reanalyzing}
+        />
+      )}
 
       {/* Inline Feedback Banner */}
       {feedback && (
@@ -496,7 +634,7 @@ export default function AnomaliesTabPanel({
       </div>
 
       {/* Adaptive Method Selection Report */}
-      {(profilesList.length > 0 || excludedList.length > 0) && (
+      {(profilesList.length > 0 || catProfilesList.length > 0 || excludedList.length > 0) && (
         <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-6 shadow-card">
           <div className="flex items-center gap-2">
             <BarChart3 className="h-4 w-4 text-sky-600" />
@@ -588,6 +726,44 @@ export default function AnomaliesTabPanel({
                       </tr>
                     );
                   })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {catProfilesList.length > 0 && (
+            <div className="custom-scrollbar mt-4 overflow-x-auto rounded-xl border border-teal-100">
+              <table className="min-w-full divide-y divide-teal-100 text-left text-xs">
+                <thead className="bg-teal-50/60 text-ink-subtle">
+                  <tr>
+                    <th className="px-3 py-2.5 font-semibold">Categorical Column</th>
+                    <th className="px-3 py-2.5 font-semibold">n / Unique</th>
+                    <th className="px-3 py-2.5 font-semibold">Core Categories (Coverage)</th>
+                    <th className="px-3 py-2.5 font-semibold">Detector</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-teal-50 bg-white">
+                  {catProfilesList.map((cp) => (
+                    <tr key={cp.column} className="hover:bg-[#F8FBFF]">
+                      <td className="px-3 py-2.5 font-mono font-bold text-[#101828]">
+                        {cp.column}
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-[11px] text-[#101828]">
+                        {cp.valid_count} / {cp.unique_count}
+                      </td>
+                      <td className="px-3 py-2.5 text-[11px] text-ink-muted">
+                        <span className="font-mono font-semibold text-[#101828]">
+                          {(cp.core_categories || []).join(', ')}
+                        </span>{' '}
+                        ({cp.core_coverage_pct}%)
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <span className="inline-flex rounded-full bg-teal-50 px-2 py-0.5 text-[10px] font-bold text-teal-800 ring-1 ring-inset ring-teal-200">
+                          Frequency Rarity
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
@@ -772,7 +948,11 @@ export default function AnomaliesTabPanel({
                 const otherMethods = ev.other_methods_flagged || ref.other_methods_flagged || [];
                 const mBadge =
                   METHOD_BADGE[selectedMethod] || 'bg-slate-100 text-[#101828] ring-slate-200';
-                const statusInfo = STATUS_META[item.status] || STATUS_META.pending;
+                const statusKey =
+                  item.review_status === 'verified_legitimate'
+                    ? 'verified_legitimate'
+                    : item.status;
+                const statusInfo = STATUS_META[statusKey] || STATUS_META.pending;
                 const cardErr = cardErrors[item.id];
                 const draftVal = draftValues[item.id] ?? '';
 
@@ -818,11 +998,22 @@ export default function AnomaliesTabPanel({
                             </span>
                           )}
                         </div>
-                        <span
-                          className={`inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ring-inset ${statusInfo.pill}`}
-                        >
-                          {statusInfo.label}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-bold ring-1 ring-inset ${
+                              statusKey === 'verified_legitimate'
+                                ? 'bg-emerald-50 text-emerald-700 ring-emerald-200'
+                                : 'bg-amber-50 text-amber-800 ring-amber-200'
+                            }`}
+                          >
+                            {statusKey === 'verified_legitimate' ? 'Valid' : 'Anomaly'}
+                          </span>
+                          <span
+                            className={`inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ring-inset ${statusInfo.pill}`}
+                          >
+                            {statusInfo.label}
+                          </span>
+                        </div>
                       </div>
 
                       <div className="mt-3 grid grid-cols-2 gap-2.5 rounded-xl border border-sky-100 bg-[#F9FCFF] p-3 sm:grid-cols-3">
@@ -837,7 +1028,7 @@ export default function AnomaliesTabPanel({
                         </div>
                         <div>
                           <span className="block text-[10px] font-semibold uppercase tracking-wider text-ink-subtle">
-                            Anomaly Score / |Z|
+                            {selectedMethod === 'Frequency Rarity' ? 'Rarity Score / Ratio' : 'Anomaly Score / |Z|'}
                           </span>
                           <span className="mt-0.5 inline-flex items-center gap-1 font-mono text-xs font-bold text-[#101828]">
                             <Activity className="h-3.5 w-3.5 text-sky-600" />
@@ -846,13 +1037,27 @@ export default function AnomaliesTabPanel({
                         </div>
                         <div>
                           <span className="block text-[10px] font-semibold uppercase tracking-wider text-ink-subtle">
-                            Genuine Median / IQR
+                            {selectedMethod === 'Frequency Rarity' ? 'Core Categories' : 'Genuine Median / IQR'}
                           </span>
                           <span className="mt-0.5 block font-mono text-xs font-semibold text-[#101828]">
-                            {ref.reference_median ?? '—'} ([{ref.q1 ?? '—'}, {ref.q3 ?? '—'}])
+                            {selectedMethod === 'Frequency Rarity'
+                              ? (ref.core_categories || []).join(', ') || '—'
+                              : `${ref.reference_median ?? '—'} ([${ref.q1 ?? '—'}, ${ref.q3 ?? '—'}])`}
                           </span>
                         </div>
                       </div>
+
+                      {!hasProposal &&
+                        ref.optional_statistical_estimate !== null &&
+                        ref.optional_statistical_estimate !== undefined && (
+                          <p className="mt-2 rounded-lg border border-sky-100 bg-[#F9FCFF] px-3 py-1.5 font-mono text-[11px] text-ink-muted">
+                            Optional estimate (not verified):{' '}
+                            <strong className="text-[#101828]">
+                              {String(ref.optional_statistical_estimate)}
+                            </strong>{' '}
+                            ({ref.optional_estimate_method || 'Statistical Estimate'})
+                          </p>
+                        )}
 
                       {hasProposal && (
                         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/60 px-3 py-2 text-xs">
@@ -964,10 +1169,17 @@ export default function AnomaliesTabPanel({
                         <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
-                            disabled={isBusy || item.status === 'verified'}
+                            disabled={
+                              isBusy ||
+                              item.status === 'verified' ||
+                              item.status === 'verified_legitimate' ||
+                              item.review_status === 'verified_legitimate'
+                            }
                             onClick={() => runAction(item.id, 'verify_keep')}
                             className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold ${
-                              item.status === 'verified'
+                              item.status === 'verified' ||
+                              item.status === 'verified_legitimate' ||
+                              item.review_status === 'verified_legitimate'
                                 ? 'bg-teal-600 text-white'
                                 : 'border border-teal-200 bg-white text-teal-800 hover:bg-teal-50'
                             } disabled:opacity-60`}

@@ -33,8 +33,7 @@ const SIDEBAR_ITEMS = [
   { label: 'AI Agents', to: '/agents', icon: Bot, active: true },
   { label: 'Corrections', to: '/corrections', icon: CheckCheck, active: true },
   { label: 'Reports', to: '/reports', icon: FileBarChart2, active: true },
-  { label: 'Evaluation', to: '/evaluation', icon: FlaskConical, active: true },
-  { label: 'Settings', to: '/settings', icon: Settings, comingSoon: true },
+  { label: 'Evaluation', to: '/evaluation', icon: FlaskConical, active: true }
 ];
 
 export default function DashboardLayout({ children }) {
@@ -180,19 +179,7 @@ export default function DashboardLayout({ children }) {
         </div>
       </div>
 
-      {(!collapsed || isMobile) && (
-        <div className="p-3.5">
-          <div className="rounded-2xl border border-sky-200/80 bg-gradient-to-br from-[#F4FAFF] to-[#EAF6FF] p-4 shadow-card">
-            <div className="flex items-center gap-2">
-              <span className="h-2 w-2 rounded-full bg-emerald-500" />
-              <p className="text-xs font-semibold text-[#101828]">Phase 2 AI Active</p>
-            </div>
-            <p className="mt-1.5 text-[11px] leading-relaxed text-ink-muted">
-              LangGraph Supervisor, Isolation Forest, and AI Correction Review enabled.
-            </p>
-          </div>
-        </div>
-      )}
+     
     </div>
   );
 

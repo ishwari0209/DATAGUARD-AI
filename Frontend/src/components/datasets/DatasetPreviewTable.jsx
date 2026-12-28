@@ -11,14 +11,27 @@ const DTYPE_BADGE_MAP = {
   Text: 'bg-slate-100 text-slate-700 ring-slate-200',
 };
 
+const DELIMITER_DISPLAY = {
+  ',': 'Comma (,)',
+  ';': 'Semicolon (;)',
+  '\t': 'Tab (\\t)',
+  '|': 'Pipe (|)',
+};
+
 export default function DatasetPreviewTable({
   dataset,
   columns = [],
   rows = [],
   previewRowCount,
   showMetadataBanner = true,
+  csvDelimiter,
+  csvDelimiterLabel,
 }) {
   const shownRows = previewRowCount ?? rows.length;
+  const effectiveDelimiter = csvDelimiter || dataset?.csv_delimiter || null;
+  const effectiveDelimiterLabel =
+    csvDelimiterLabel ||
+    (effectiveDelimiter ? DELIMITER_DISPLAY[effectiveDelimiter] || effectiveDelimiter : null);
 
   return (
     <div className="space-y-5">
@@ -48,6 +61,7 @@ export default function DatasetPreviewTable({
             </p>
             <p className="mt-0.5 text-xs uppercase text-ink-subtle">
               {dataset.file_type} format
+              {effectiveDelimiterLabel ? ` • ${effectiveDelimiterLabel}` : ''}
             </p>
           </div>
 
@@ -139,6 +153,7 @@ export default function DatasetPreviewTable({
             </h3>
             <p className="text-xs text-ink-subtle">
               Displaying {shownRows} of {formatNumber(dataset?.total_rows ?? shownRows)} rows
+              {effectiveDelimiterLabel ? ` • Delimiter: ${effectiveDelimiterLabel}` : ''}
             </p>
           </div>
           <span className="text-xs font-medium text-sky-700">

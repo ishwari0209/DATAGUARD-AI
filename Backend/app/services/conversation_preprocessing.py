@@ -381,7 +381,15 @@ def _parse_conversation_rows(
     decoded, detected_enc, has_bom, encoding_issues = decode_text_bytes(raw_bytes)
 
     if file_type == "csv":
-        reader = csv.DictReader(io.StringIO(decoded, newline=""))
+        from app.utils.validators import detect_csv_delimiter_from_text
+
+        det = detect_csv_delimiter_from_text(decoded)
+        reader = csv.DictReader(
+            io.StringIO(decoded, newline=""),
+            delimiter=det.delimiter,
+            quotechar='"',
+            doublequote=True,
+        )
         if not reader.fieldnames:
             raise DatasetValidationError("CSV file has no header columns.")
         columns = [c for c in reader.fieldnames if c is not None and c != ""]

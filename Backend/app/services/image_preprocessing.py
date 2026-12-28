@@ -350,6 +350,7 @@ def _compute_quality_metrics(pil_img: Image.Image) -> Tuple[Dict[str, Any], str]
             "underexposed_ratio": round(float(np.mean(gray <= 10.0)), 4),
             "noise_level": 0.0,
             "dynamic_range": round(float(np.max(gray) - np.min(gray)), 2),
+            "contrast_std": round(float(np.std(gray)), 2),
         }, phash
 
     if cv2 is not None:
@@ -382,6 +383,7 @@ def _compute_quality_metrics(pil_img: Image.Image) -> Tuple[Dict[str, Any], str]
     over_ratio = float(np.mean(gray >= 245.0))
     under_ratio = float(np.mean(gray <= 10.0))
     dyn_range = float(np.max(gray) - np.min(gray))
+    contrast_std = float(np.std(gray))
 
     return {
         "blur_score": round(blur_score, 2),
@@ -390,6 +392,7 @@ def _compute_quality_metrics(pil_img: Image.Image) -> Tuple[Dict[str, Any], str]
         "underexposed_ratio": round(under_ratio, 4),
         "noise_level": round(noise_level, 2),
         "dynamic_range": round(dyn_range, 2),
+        "contrast_std": round(contrast_std, 2),
     }, phash
 
 
@@ -501,8 +504,16 @@ def _parse_metadata_table(file_path: Path, ext: str) -> Tuple[List[str], List[Di
     """Read CSV, XLSX, XLS, JSON, or JSONL metadata table into ordered columns and row dicts."""
     raw = file_path.read_bytes()
     if ext == "csv":
+        from app.utils.validators import detect_csv_delimiter_from_text
+
         decoded, _, _, _ = decode_text_bytes(raw)
-        reader = csv.DictReader(io.StringIO(decoded, newline=""))
+        det = detect_csv_delimiter_from_text(decoded)
+        reader = csv.DictReader(
+            io.StringIO(decoded, newline=""),
+            delimiter=det.delimiter,
+            quotechar='"',
+            doublequote=True,
+        )
         cols = [str(c) for c in (reader.fieldnames or []) if c is not None]
         rows = [{c: row.get(c) for c in cols} for row in reader]
         return cols, rows

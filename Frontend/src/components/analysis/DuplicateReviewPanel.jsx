@@ -46,9 +46,13 @@ const STATUS_BADGE = {
 export default function DuplicateReviewPanel({
   suggestions = [],
   duplicateOverview = {},
+  latestValidationReport = null,
+  latestCleanedExportId = null,
   onDuplicateAction,
   onRescanDuplicates,
   onBulkDecide,
+  onReanalyzeCleaned,
+  reanalyzing = false,
 }) {
   const availableColumns = useMemo(
     () => duplicateOverview?.available_columns || [],
@@ -131,6 +135,8 @@ export default function DuplicateReviewPanel({
     });
   }, [dupSuggestions]);
 
+  const dupValidation = latestValidationReport?.duplicate_validation || null;
+
   const counts = useMemo(() => {
     const exactGroups = groups.filter((g) => g.dupType === 'exact_duplicate');
     const keyGroups = groups.filter((g) => g.dupType === 'key_based_duplicate');
@@ -140,19 +146,74 @@ export default function DuplicateReviewPanel({
       .filter((g) => g.status === 'pending' || g.status === 'rejected')
       .map((g) => g.id);
     const statusCounts = computeCategoryCounts(dupSuggestions);
+
+    const redundantRowsFor = (list) =>
+      list.reduce(
+        (acc, g) => acc + Math.max(1, (g.rowNumbers?.length || 1) - 1),
+        0
+      );
+    const involvedRowsFor = (list) =>
+      list.reduce((acc, g) => acc + (g.rowNumbers?.length || 0), 0);
+
+    const actionableGroupsList = groups.filter(
+      (g) => !['applied', 'rejected', 'dismissed', 'verified', 'resolved'].includes(String(g.status || '').toLowerCase())
+    );
+    const resolvedGroupsList = groups.filter((g) => g.status === 'applied');
+    const cleanedUnresolvedList = dupValidation?.unresolved_duplicate_groups || [];
+
+    const hasCleanedValidation = Boolean(dupValidation);
+    const exactGroupCount = hasCleanedValidation
+      ? Number(dupValidation.remaining_exact_duplicate_groups || 0)
+      : duplicateOverview?.exact_duplicate_groups ?? exactGroups.length;
+    const exactRowCount = hasCleanedValidation
+      ? Number(dupValidation.remaining_exact_duplicate_rows || 0)
+      : duplicateOverview?.exact_duplicate_count ?? redundantRowsFor(exactGroups);
+    const keyGroupCount = hasCleanedValidation
+      ? Number(dupValidation.remaining_key_duplicate_groups || 0)
+      : duplicateOverview?.key_duplicate_count ?? keyGroups.length;
+    const nearGroupCount = hasCleanedValidation
+      ? Number(dupValidation.remaining_near_duplicate_groups || 0)
+      : duplicateOverview?.near_duplicate_count ?? nearGroups.length;
+    const compGroupCount = hasCleanedValidation
+      ? Number(dupValidation.remaining_composite_duplicate_groups || 0)
+      : duplicateOverview?.composite_duplicate_count ?? compGroups.length;
+
+    const unresolvedGroupCount = hasCleanedValidation
+      ? Math.max(statusCounts.actionable, Number(dupValidation.remaining_unresolved_groups || 0))
+      : statusCounts.actionable;
+    const unresolvedRedundantRows = hasCleanedValidation
+      ? Math.max(
+          redundantRowsFor(actionableGroupsList),
+          Number(dupValidation.remaining_exact_duplicate_rows || 0)
+        )
+      : redundantRowsFor(actionableGroupsList);
+
     return {
       total: groups.length,
-      actionable: statusCounts.actionable,
+      actionable: unresolvedGroupCount,
+      actionableRows: unresolvedRedundantRows,
       pending: statusCounts.pending,
       approved: statusCounts.approved,
       applied: statusCounts.applied,
-      exact: duplicateOverview?.exact_duplicate_count ?? exactGroups.length,
-      key: duplicateOverview?.key_duplicate_count ?? keyGroups.length,
-      near: duplicateOverview?.near_duplicate_count ?? nearGroups.length,
-      composite: duplicateOverview?.composite_duplicate_count ?? compGroups.length,
+      dismissed: statusCounts.rejected + statusCounts.dismissed,
+      resolvedRows: hasCleanedValidation
+        ? Number(dupValidation.resolved_duplicate_rows || 0)
+        : redundantRowsFor(resolvedGroupsList),
+      keptGroups: hasCleanedValidation
+        ? Number(dupValidation.kept_duplicate_groups || 0)
+        : groups.filter((g) => g.actionType === 'keep_all' && g.status === 'applied').length,
+      exactGroups: exactGroupCount,
+      exactRows: exactRowCount,
+      keyGroups: keyGroupCount,
+      keyRows: involvedRowsFor(keyGroups),
+      nearGroups: nearGroupCount,
+      nearRows: involvedRowsFor(nearGroups),
+      compositeGroups: compGroupCount,
+      compositeRows: involvedRowsFor(compGroups),
+      cleanedUnresolvedList,
       safeExactApproveIds,
     };
-  }, [groups, dupSuggestions, duplicateOverview]);
+  }, [groups, dupSuggestions, duplicateOverview, dupValidation]);
 
   const filteredGroups = useMemo(() => {
     if (typeFilter === 'all') return groups;
@@ -195,19 +256,39 @@ export default function DuplicateReviewPanel({
 
   return (
     <div className="space-y-6">
-      {/* Top 5 KPI Cards */}
+      {/* Top 5 KPI Cards — Groups vs Rows explicitly separated */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         {[
           {
             label: 'Unresolved Duplicate Groups',
             value: counts.actionable,
-            subtitle: `${counts.total} total, ${counts.applied} applied, ${counts.pending} pending`,
+            subtitle: `${counts.actionableRows} redundant row(s) • ${counts.applied} resolved (${counts.resolvedRows} rows) • ${counts.dismissed} dismissed`,
             accent: 'text-[#101828]',
           },
-          { label: 'Exact Duplicates', value: counts.exact, accent: 'text-sky-700' },
-          { label: 'Key-Based Groups', value: counts.key, accent: 'text-indigo-700' },
-          { label: 'Near-Duplicates (Fuzzy)', value: counts.near, accent: 'text-amber-700' },
-          { label: 'Composite-Key Groups', value: counts.composite, accent: 'text-violet-700' },
+          {
+            label: 'Exact Duplicate Groups',
+            value: counts.exactGroups,
+            subtitle: `${counts.exactRows} redundant duplicate row(s)`,
+            accent: 'text-sky-700',
+          },
+          {
+            label: 'Key-Based Groups',
+            value: counts.keyGroups,
+            subtitle: `${counts.keyRows} row(s) in key groups`,
+            accent: 'text-indigo-700',
+          },
+          {
+            label: 'Near-Duplicates (Fuzzy)',
+            value: counts.nearGroups,
+            subtitle: `${counts.nearRows} row(s) in fuzzy groups`,
+            accent: 'text-amber-700',
+          },
+          {
+            label: 'Composite-Key Groups',
+            value: counts.compositeGroups,
+            subtitle: `${counts.compositeRows} row(s) in composite groups`,
+            accent: 'text-violet-700',
+          },
         ].map((card) => (
           <div
             key={card.label}
@@ -221,6 +302,67 @@ export default function DuplicateReviewPanel({
           </div>
         ))}
       </div>
+
+      {/* Synchronized Post-Correction Duplicate Validation Banner */}
+      {dupValidation && (
+        <div
+          data-testid="duplicate-validation-sync"
+          className="flex flex-col gap-3 rounded-2xl border border-sky-200/80 bg-[#F5FAFF] p-4 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="space-y-1 text-xs">
+            <p className="font-bold text-[#101828]">
+              Post-Correction Cleaned Dataset Duplicate Status ({latestValidationReport?.dataset_version || 'Cleaned'})
+            </p>
+            <p className="text-ink-muted">
+              Resolved: <strong>{dupValidation.resolved_duplicate_groups ?? 0}</strong> group(s) ({dupValidation.resolved_duplicate_rows ?? 0} row(s) removed)
+              {' '}• Kept: <strong>{dupValidation.kept_duplicate_groups ?? 0}</strong>
+              {' '}• Dismissed: <strong>{dupValidation.dismissed_duplicate_groups ?? 0}</strong>
+              {' '}• Remaining on Cleaned Dataset: <strong>{dupValidation.remaining_unresolved_groups ?? 0}</strong> group(s) ({dupValidation.remaining_exact_duplicate_rows ?? 0} exact duplicate row(s))
+            </p>
+          </div>
+          {counts.cleanedUnresolvedList.length > 0 && typeof onReanalyzeCleaned === 'function' && (
+            <button
+              type="button"
+              disabled={reanalyzing}
+              onClick={() => onReanalyzeCleaned(latestCleanedExportId)}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#101828] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1D2939] disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 text-brand-400 ${reanalyzing ? 'animate-spin' : ''}`} />
+              {reanalyzing ? 'Starting Re-analysis...' : 'Re-analyze Cleaned Dataset'}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Unresolved duplicates present on cleaned dataset before re-analysis */}
+      {counts.cleanedUnresolvedList.length > 0 &&
+        groups.every((g) => ['applied', 'rejected', 'dismissed', 'verified', 'resolved'].includes(String(g.status || '').toLowerCase())) && (
+          <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-5 space-y-3">
+            <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
+              <AlertTriangle className="h-4 w-4 text-amber-600" />
+              Unresolved Duplicates Remaining in Cleaned Dataset ({counts.cleanedUnresolvedList.length} group(s))
+            </div>
+            <div className="space-y-2">
+              {counts.cleanedUnresolvedList.map((ug) => (
+                <div
+                  key={ug.group_id || (ug.row_numbers || []).join('-')}
+                  className="rounded-xl border border-amber-200/80 bg-white p-3 text-xs"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono font-bold text-[#101828]">{ug.group_id}</span>
+                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                      {ug.duplicate_type}
+                    </span>
+                    <span className="text-ink-muted">
+                      Rows: {(ug.row_numbers || []).join(', ')} ({Math.max(0, (ug.row_numbers || []).length - 1)} redundant row(s))
+                    </span>
+                  </div>
+                  {ug.reason && <p className="mt-1 text-ink-muted">{ug.reason}</p>}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
       {/* Configurable Key / Composite / RapidFuzz Threshold Toolbar */}
       <div className="rounded-2xl border border-sky-200/80 bg-white/95 p-6 shadow-card">

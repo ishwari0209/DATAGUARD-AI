@@ -59,8 +59,10 @@ from app.schemas.unified_dataset import (
     UnifiedDashboardStats,
     UnifiedDatasetItem,
     UnifiedDatasetListResponse,
+    UnifiedDelimiterPreviewRequest,
     UnifiedUploadClassificationResponse,
 )
+from app.services.dataset_classifier import classify_dataset_bytes
 from app.services.classification_service import (
     execute_dataset_classification,
     make_classification_session_factory,
@@ -100,7 +102,7 @@ from app.services.image_analysis_service import persist_image_records
 from app.services.image_preprocessing import ingest_image_bundle, inspect_zip_manifest
 from app.services.profiling_service import validate_and_profile_bytes
 from app.services.text_preprocessing import preprocess_text_bytes
-from app.utils.validators import DatasetValidationError, sanitize_display_filename
+from app.utils.validators import DatasetValidationError, normalize_csv_delimiter, sanitize_display_filename
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Unified Datasets & Classification"])
@@ -110,6 +112,7 @@ def _to_classification_response(
     record: DatasetClassification,
     duplicate_prevented: bool = False,
 ) -> UnifiedUploadClassificationResponse:
+    sigs = dict(record.signals or {})
     return UnifiedUploadClassificationResponse(
         pending_id=record.pending_id,
         filename=record.filename,
@@ -128,7 +131,11 @@ def _to_classification_response(
         recommended_image_column=getattr(record, "recommended_image_column", None),
         recommended_audio_column=getattr(record, "recommended_audio_column", None),
         available_columns=list(record.available_columns or []),
-        signals=dict(record.signals or {}),
+        csv_delimiter=sigs.get("csv_delimiter"),
+        csv_delimiter_label=sigs.get("csv_delimiter_label"),
+        delimiter_ambiguous=bool(sigs.get("delimiter_ambiguous", False)),
+        delimiter_candidates=list(sigs.get("delimiter_candidates") or []),
+        signals=sigs,
         sample_preview=list(record.sample_preview or []),
         candidate_pipelines={
             "tabular": TABULAR_PIPELINE_AGENTS,
@@ -199,6 +206,7 @@ async def unified_upload_and_classify(
     file: Optional[UploadFile] = File(default=None),
     files: Optional[List[UploadFile]] = File(default=None),
     dataset_name: Optional[str] = Form(default=None),
+    delimiter: Optional[str] = Form(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -246,11 +254,17 @@ async def unified_upload_and_classify(
                     status_code=getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413),
                     detail=f"Combined multi-file upload exceeds {settings.MAX_UPLOAD_SIZE_MB * 4} MB limit.",
                 )
-            cname = sanitize_display_filename(up.filename or f"file_{len(file_entries) + 1}")
+            raw_fn = (up.filename or f"file_{len(file_entries) + 1}").replace("\\", "/").strip("/")
+            parts = [seg for seg in raw_fn.split("/") if seg and seg != "."]
+            if len(parts) > 1 and ".." not in parts and ":" not in parts[0]:
+                cname = "/".join(sanitize_display_filename(seg) for seg in parts)[:255]
+            else:
+                cname = sanitize_display_filename(up.filename or f"file_{len(file_entries) + 1}")
             if cname in seen_names:
                 stem = Path(cname).stem
                 suf = Path(cname).suffix
-                cname = f"{stem}_{len(file_entries) + 1}{suf}"
+                parent = "" if "/" not in cname else f"{cname.rsplit('/', 1)[0]}/"
+                cname = f"{parent}{stem}_{len(file_entries) + 1}{suf}"
             seen_names.add(cname)
             file_entries.append((cname, up_bytes))
 
@@ -275,10 +289,12 @@ async def unified_upload_and_classify(
         raw_filename=display_filename,
         content=content,
     )
+    requested_delim = normalize_csv_delimiter(delimiter)
     content_sha256 = hashlib.sha256(content).hexdigest()
     session_factory = make_classification_session_factory(db)
 
-    # Duplicate upload / retry protection: reuse active or previously saved unconfirmed upload
+    # Duplicate upload / retry protection: reuse active or previously saved unconfirmed upload,
+    # EXCEPT re-classify if the existing CSV record lacks delimiter metadata or caller supplied a different delimiter.
     existing = (
         db.query(DatasetClassification)
         .filter(
@@ -293,7 +309,23 @@ async def unified_upload_and_classify(
     if existing is not None:
         raw_path = resolve_pending_raw_path(existing.stored_raw_filename)
         if raw_path.is_file():
-            if existing.status in ("pending", "processing", "completed"):
+            existing_sigs = dict(existing.signals or {})
+            is_csv_record = str(existing.file_type).lower() == "csv"
+            stale_csv_meta = (
+                is_csv_record
+                and existing.status == "completed"
+                and "csv_delimiter" not in existing_sigs
+            )
+            delimiter_override_changed = bool(
+                is_csv_record
+                and requested_delim
+                and requested_delim != (existing_sigs.get("requested_delimiter") or existing_sigs.get("csv_delimiter"))
+            )
+            if (
+                existing.status in ("pending", "processing", "completed")
+                and not stale_csv_meta
+                and not delimiter_override_changed
+            ):
                 logger.info(
                     "upload_duplicate_reused pending_id=%s status=%s filename=%s",
                     existing.pending_id,
@@ -302,9 +334,17 @@ async def unified_upload_and_classify(
                 )
                 return _to_classification_response(existing, duplicate_prevented=True)
 
-            # Previously failed -> re-queue cleanly without losing uploaded raw file
+            # Previously failed, stale pre-delimiter CSV, or caller overrode delimiter -> re-queue cleanly
             existing.status = "pending"
             existing.current_stage = "queued"
+            existing.detected_type = None
+            existing.confidence = None
+            existing.is_ambiguous = False
+            existing.is_mixed = False
+            existing.classification_reason = None
+            existing.available_columns = []
+            existing.sample_preview = []
+            existing.signals = {"requested_delimiter": requested_delim} if requested_delim else {}
             existing.error_message = None
             existing.started_at = None
             existing.completed_at = None
@@ -317,9 +357,11 @@ async def unified_upload_and_classify(
                 session_factory,
             )
             logger.info(
-                "upload_failed_record_requeued pending_id=%s filename=%s",
+                "upload_record_requeued pending_id=%s filename=%s stale_csv=%s delim_changed=%s",
                 existing.pending_id,
                 clean_name,
+                stale_csv_meta,
+                delimiter_override_changed,
             )
             return _to_classification_response(existing, duplicate_prevented=True)
 
@@ -336,6 +378,7 @@ async def unified_upload_and_classify(
         status="pending",
         current_stage="queued",
         supported_types=supported_types,
+        signals={"requested_delimiter": requested_delim} if requested_delim else {},
     )
     try:
         db.add(record)
@@ -361,6 +404,45 @@ async def unified_upload_and_classify(
     return _to_classification_response(record)
 
 
+def _refresh_stale_csv_classification_if_needed(
+    db: Session,
+    record: DatasetClassification,
+) -> DatasetClassification:
+    """Re-classify legacy completed CSV pending records that lack delimiter metadata."""
+    sigs = dict(record.signals or {})
+    if (
+        record.status == "completed"
+        and str(record.file_type).lower() == "csv"
+        and "csv_delimiter" not in sigs
+    ):
+        raw_path = resolve_pending_raw_path(record.stored_raw_filename)
+        if raw_path.is_file():
+            t0 = time.perf_counter()
+            result = classify_dataset_bytes(
+                raw_filename=record.filename,
+                content=raw_path.read_bytes(),
+                explicit_delimiter=sigs.get("requested_delimiter"),
+            )
+            record.detected_type = result.detected_type
+            record.confidence = result.confidence
+            record.is_ambiguous = result.is_ambiguous
+            record.is_mixed = result.is_mixed
+            record.classification_reason = result.classification_reason
+            record.supported_types = result.supported_types
+            record.recommended_text_column = result.recommended_text_column
+            record.recommended_label_column = result.recommended_label_column
+            record.recommended_image_column = result.recommended_image_column
+            record.recommended_audio_column = result.recommended_audio_column
+            record.available_columns = result.available_columns
+            record.signals = result.signals
+            record.sample_preview = result.sample_preview
+            record.duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            record.error_message = None
+            db.commit()
+            db.refresh(record)
+    return record
+
+
 @router.get(
     "/datasets/unified/{pending_id}/status",
     response_model=UnifiedUploadClassificationResponse,
@@ -372,6 +454,7 @@ def get_classification_status(
 ):
     """Return classification status (pending | processing | completed | failed) and progress."""
     record = _get_owned_classification(db, pending_id, current_user)
+    record = _refresh_stale_csv_classification_if_needed(db, record)
     return _to_classification_response(record)
 
 
@@ -386,6 +469,7 @@ def get_staged_classification(
 ):
     """Retrieve pending classification details with strict user ownership check."""
     record = _get_owned_classification(db, pending_id, current_user)
+    record = _refresh_stale_csv_classification_if_needed(db, record)
     return _to_classification_response(record)
 
 
@@ -401,6 +485,7 @@ def retry_dataset_classification(
 ):
     """Safely retry a failed classification using preserved raw uploaded file; skips if already active/completed."""
     record = _get_owned_classification(db, pending_id, current_user)
+    record = _refresh_stale_csv_classification_if_needed(db, record)
     if record.status in ("pending", "processing", "completed"):
         return _to_classification_response(record, duplicate_prevented=True)
 
@@ -427,6 +512,59 @@ def retry_dataset_classification(
         session_factory,
     )
     logger.info("classification_retry_queued pending_id=%s", pending_id)
+    return _to_classification_response(record)
+
+
+@router.post(
+    "/datasets/unified/{pending_id}/preview-delimiter",
+    response_model=UnifiedUploadClassificationResponse,
+)
+def preview_csv_with_delimiter(
+    pending_id: str,
+    payload: UnifiedDelimiterPreviewRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Re-inspect a staged CSV file with a manually selected delimiter without modifying raw bytes."""
+    record = _get_owned_classification(db, pending_id, current_user)
+    if str(record.file_type).lower() != "csv":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Delimiter selection only applies to CSV files.",
+        )
+    raw_path = resolve_pending_raw_path(record.stored_raw_filename)
+    if not raw_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Preserved uploaded dataset file could not be located.",
+        )
+    norm_delim = normalize_csv_delimiter(payload.delimiter)
+    t0 = time.perf_counter()
+    content = raw_path.read_bytes()
+    result = classify_dataset_bytes(
+        raw_filename=record.filename,
+        content=content,
+        explicit_delimiter=norm_delim,
+    )
+    record.status = "completed"
+    record.current_stage = "completed"
+    record.detected_type = result.detected_type
+    record.confidence = result.confidence
+    record.is_ambiguous = result.is_ambiguous
+    record.is_mixed = result.is_mixed
+    record.classification_reason = result.classification_reason
+    record.supported_types = result.supported_types
+    record.recommended_text_column = result.recommended_text_column
+    record.recommended_label_column = result.recommended_label_column
+    record.recommended_image_column = result.recommended_image_column
+    record.recommended_audio_column = result.recommended_audio_column
+    record.available_columns = list(result.available_columns or [])
+    record.signals = {**(result.signals or {}), "requested_delimiter": norm_delim, "delimiter_ambiguous": False}
+    record.sample_preview = list(result.sample_preview or [])
+    record.duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    record.error_message = None
+    db.commit()
+    db.refresh(record)
     return _to_classification_response(record)
 
 
@@ -764,12 +902,21 @@ def confirm_dataset_classification(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Format '.{file_type}' cannot be processed by the Tabular pipeline. Supported: CSV, XLSX, XLS.",
             )
+        sigs = dict(record.signals or {})
+        selected_delim = normalize_csv_delimiter(payload.selected_delimiter) if payload.selected_delimiter else None
+        if file_type == "csv" and sigs.get("delimiter_ambiguous") and not selected_delim and not sigs.get("requested_delimiter"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="CSV delimiter detection was ambiguous. Please select a delimiter (Comma, Semicolon, Tab, or Pipe) before confirming.",
+            )
+        eff_delim = selected_delim or sigs.get("requested_delimiter") or sigs.get("csv_delimiter")
         profiled = validate_and_profile_bytes(
             raw_filename=final_name,
             content=content,
             max_bytes=settings.max_upload_size_bytes,
             max_mb=settings.MAX_UPLOAD_SIZE_MB,
             preview_limit=settings.PREVIEW_MAX_ROWS,
+            explicit_delimiter=eff_delim,
         )
         stored_filename, relative_path = save_validated_file(
             content=content, file_type=profiled.file_type
@@ -780,6 +927,7 @@ def confirm_dataset_classification(
             stored_filename=stored_filename,
             file_path=relative_path,
             file_type=profiled.file_type,
+            csv_delimiter=profiled.csv_delimiter,
             file_size=profiled.file_size,
             total_rows=profiled.total_rows,
             total_columns=profiled.total_columns,

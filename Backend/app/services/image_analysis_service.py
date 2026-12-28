@@ -31,6 +31,7 @@ from app.agents.image.image_supervisor import (
     run_image_detection_pipeline,
     run_multimodal_detection_pipeline,
 )
+from app.evaluation.efficiency_metrics import track_pipeline_resources
 from app.models.image_dataset import (
     ImageAnalysisRun,
     ImageCleanedExport,
@@ -43,10 +44,18 @@ from app.models.image_dataset import (
 from app.models.user import User
 from app.services.file_service import (
     delete_cleaned_file,
+    delete_cleaned_image_dir,
     resolve_record_image_disk_path,
+    resolve_safe_cleaned_image_dir,
     resolve_safe_image_bundle_dir,
     resolve_safe_image_member_path,
     save_cleaned_file,
+)
+from app.services.image_correction_processor import (
+    IMAGE_PROCESSING_ACTIONS,
+    IMAGE_TRANSFORM_ORDER,
+    apply_single_image_operation,
+    parse_dimensions_spec,
 )
 from app.services.image_url_service import (
     fetch_and_cache_image_url,
@@ -263,18 +272,19 @@ def execute_image_analysis_run(
 
     try:
         t0 = time.perf_counter()
-        if dataset_mode == "multimodal":
-            pipeline_res = run_multimodal_detection_pipeline(
-                preprocessed=preprocessed,
-                config=config,
-                progress_callback=_on_progress,
-            )
-        else:
-            pipeline_res = run_image_detection_pipeline(
-                preprocessed=preprocessed,
-                config=config,
-                progress_callback=_on_progress,
-            )
+        with track_pipeline_resources() as exec_telemetry:
+            if dataset_mode == "multimodal":
+                pipeline_res = run_multimodal_detection_pipeline(
+                    preprocessed=preprocessed,
+                    config=config,
+                    progress_callback=_on_progress,
+                )
+            else:
+                pipeline_res = run_image_detection_pipeline(
+                    preprocessed=preprocessed,
+                    config=config,
+                    progress_callback=_on_progress,
+                )
 
         issues_payload: List[Dict[str, Any]] = pipeline_res.get("issues", [])
         suggestions_payload: List[Dict[str, Any]] = pipeline_res.get("correction_suggestions", [])
@@ -298,6 +308,11 @@ def execute_image_analysis_run(
             "exports": {},
         }
         summary_report["duration_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        summary_report["execution_metrics"] = {
+            "wall_clock_ms": exec_telemetry.get("wall_clock_ms"),
+            "heap_memory_mb": exec_telemetry.get("heap_memory_mb"),
+            "process_memory_mb": exec_telemetry.get("process_memory_mb"),
+        }
 
         with session_factory() as db:
             run = db.query(ImageAnalysisRun).filter(ImageAnalysisRun.id == run_id).first()
@@ -469,6 +484,19 @@ def decide_image_suggestion(
                     detail=err_msg or "Replacement image URL failed security/format validation.",
                 )
             suggestion.edited_value = candidate_url
+        elif effective_action in {"normalize_dimensions", "normalize_dimensions_crop"}:
+            ev_ref = ((suggestion.evidence or {}).get("reference_values") or {}) if isinstance(suggestion.evidence, dict) else {}
+            candidate = edited_value if edited_value is not None else (suggestion.edited_value or suggestion.suggested_value)
+            try:
+                tw, th, strat = parse_dimensions_spec(
+                    candidate,
+                    ev_ref.get("target_width") or ev_ref.get("dominant_width"),
+                    ev_ref.get("target_height") or ev_ref.get("dominant_height"),
+                    default_strategy="crop" if effective_action == "normalize_dimensions_crop" else "pad",
+                )
+                suggestion.edited_value = f"{tw}x{th} ({strat})" if candidate else suggestion.edited_value
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         elif edited_value is not None:
             suggestion.edited_value = edited_value
 
@@ -686,8 +714,13 @@ def _materialize_and_evaluate_cleaned_zip(
     run_config: Dict[str, Any],
     dataset_version: str,
     export_filename: str,
-) -> Tuple[bytes, int, int, int, int, List[Dict[str, Any]], Dict[str, Any]]:
-    """Build a separate cleaned ZIP export on disk without modifying originals, then re-evaluate DQS."""
+    run_id: Optional[int] = None,
+    cleaned_dir_name: Optional[str] = None,
+) -> Tuple[bytes, int, int, int, int, List[Dict[str, Any]], Dict[str, Any], Dict[int, Dict[str, Any]]]:
+    """
+    Execute approved image corrections and materialize a separate cleaned output directory + ZIP archive
+    without modifying originals, then re-evaluate DQS and return per-suggestion processing evidence.
+    """
     bundle_dir = resolve_safe_image_bundle_dir(dataset.stored_bundle_id)
     extracted_dir = bundle_dir / "extracted"
     rep_dir = bundle_dir / "replacements"
@@ -698,6 +731,9 @@ def _materialize_and_evaluate_cleaned_zip(
     transforms_by_row: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     metadata_edits_by_row: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     changes_summary: List[Dict[str, Any]] = []
+    processing_results_by_sugg: Dict[int, Dict[str, Any]] = {}
+    processing_failures: List[Dict[str, Any]] = []
+    processed_count = 0
 
     row_by_rec_id = {r.record_id: r.row_number for r in db_records}
 
@@ -791,7 +827,7 @@ def _materialize_and_evaluate_cleaned_zip(
             )
         elif act in {"edit_url", "replace_url"}:
             url_edits_by_row[r_int] = s
-        elif act in {"convert_format", "convert_color_mode", "normalize_dimensions"}:
+        elif act in IMAGE_PROCESSING_ACTIONS:
             transforms_by_row[r_int].append(s)
         elif act in {"normalize_label", "edit_label", "edit_metadata"}:
             metadata_edits_by_row[r_int].append(s)
@@ -800,6 +836,7 @@ def _materialize_and_evaluate_cleaned_zip(
     replaced_count = 0
     kept_records: List[PreprocessedImageRecord] = []
     cleaned_metadata_rows: List[Dict[str, Any]] = []
+    cleaned_manifest_records: List[Dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory(prefix="dg_img_clean_") as tmp_root:
         tmp_dir = Path(tmp_root)
@@ -916,53 +953,87 @@ def _materialize_and_evaluate_cleaned_zip(
                     src_img_path = cand
 
             dest_img_path: Optional[Path] = None
+            row_img_transforms = sorted(
+                transforms_by_row.get(rec.row_number, []),
+                key=lambda item: (IMAGE_TRANSFORM_ORDER.get(item["recommended_action"], 50), item["id"]),
+            )
+            step_records: List[Dict[str, Any]] = []
+            orig_dims_str = f"{rec.width}x{rec.height}" if rec.width and rec.height else None
+            orig_qm = dict(rec.quality_metrics or {})
+
             if src_img_path is not None:
                 dest_img_path = resolve_safe_image_member_path(cleaned_images_dir, new_rel_path)
                 dest_img_path.parent.mkdir(parents=True, exist_ok=True)
-                img_transforms = transforms_by_row.get(rec.row_number, [])
 
-                if img_transforms:
-                    with Image.open(src_img_path) as im:
-                        out_im = im.copy()
-                        target_fmt = im.format or "PNG"
-                        for ts in img_transforms:
-                            t_act = ts["recommended_action"]
-                            t_det = (ts.get("evidence") or {}).get("reference_values", {})
-                            if t_act == "convert_color_mode":
-                                target_mode = str(ts.get("edited_value") or ts.get("suggested_value") or "RGB")
-                                if out_im.mode != target_mode:
-                                    out_im = out_im.convert(target_mode)
-                            elif t_act == "convert_format":
-                                target_fmt = str(ts.get("edited_value") or ts.get("suggested_value") or t_det.get("target_format") or "PNG").upper()
-                                if target_fmt == "JPG":
-                                    target_fmt = "JPEG"
-                                new_ext = "jpg" if target_fmt == "JPEG" else target_fmt.lower()
-                                new_rel_path = str(Path(new_rel_path).with_suffix(f".{new_ext}")).replace("\\", "/")
-                                new_filename = posixpath.basename(new_rel_path)
-                                dest_img_path = resolve_safe_image_member_path(cleaned_images_dir, new_rel_path)
-                                dest_img_path.parent.mkdir(parents=True, exist_ok=True)
-                                if dataset.selected_image_column:
-                                    row_meta[dataset.selected_image_column] = new_rel_path
-                            elif t_act == "normalize_dimensions":
-                                dw = t_det.get("target_width")
-                                dh = t_det.get("target_height")
-                                if dw and dh:
-                                    out_im = out_im.resize((int(dw), int(dh)), Image.Resampling.LANCZOS)
-                            changes_summary.append(
+                if row_img_transforms:
+                    try:
+                        with Image.open(src_img_path) as im:
+                            im.load()
+                            out_im = im.copy()
+                            target_fmt = im.format or "PNG"
+                            for ts in row_img_transforms:
+                                t_act = ts["recommended_action"]
+                                t_det = (ts.get("evidence") or {}).get("reference_values", {})
+                                step_before = f"{out_im.width}x{out_im.height}"
+                                method_used = t_act
+                                if t_act == "convert_format":
+                                    target_fmt = str(ts.get("edited_value") or ts.get("suggested_value") or t_det.get("target_format") or "PNG").upper()
+                                    if target_fmt == "JPG":
+                                        target_fmt = "JPEG"
+                                    new_ext = "jpg" if target_fmt == "JPEG" else target_fmt.lower()
+                                    new_rel_path = str(Path(new_rel_path).with_suffix(f".{new_ext}")).replace("\\", "/")
+                                    new_filename = posixpath.basename(new_rel_path)
+                                    dest_img_path = resolve_safe_image_member_path(cleaned_images_dir, new_rel_path)
+                                    dest_img_path.parent.mkdir(parents=True, exist_ok=True)
+                                    if dataset.selected_image_column:
+                                        row_meta[dataset.selected_image_column] = new_rel_path
+                                    method_used = f"Image container conversion to {target_fmt}"
+                                else:
+                                    out_im, method_used = apply_single_image_operation(
+                                        out_im,
+                                        t_act,
+                                        reference_values=t_det,
+                                        edited_value=ts.get("edited_value"),
+                                        suggested_value=ts.get("suggested_value"),
+                                        config=run_config,
+                                    )
+                                step_records.append(
+                                    {
+                                        "suggestion": ts,
+                                        "action": t_act,
+                                        "correction_method": method_used,
+                                        "before_dimensions": orig_dims_str or step_before,
+                                        "step_after_dimensions": f"{out_im.width}x{out_im.height}",
+                                    }
+                                )
+                            if target_fmt == "JPEG" and out_im.mode not in ("RGB", "L"):
+                                out_im = out_im.convert("RGB")
+                            out_im.save(dest_img_path, format=target_fmt)
+                            processed_count += 1
+                    except Exception as exc:
+                        for ts in row_img_transforms:
+                            processing_failures.append(
                                 {
                                     "suggestion_id": ts["id"],
                                     "record_id": rec.record_id,
-                                    "row_number": rec.row_number,
-                                    "action": t_act,
-                                    "before": ts.get("original_value"),
-                                    "after": ts.get("edited_value") or ts.get("suggested_value"),
+                                    "image_path": rec.relative_path or rec.filename,
+                                    "action": ts["recommended_action"],
+                                    "error": f"Failed to process image '{rec.relative_path or rec.filename}': {exc}",
                                 }
                             )
-                        if target_fmt == "JPEG" and out_im.mode not in ("RGB", "L"):
-                            out_im = out_im.convert("RGB")
-                        out_im.save(dest_img_path, format=target_fmt)
                 else:
                     shutil.copy2(src_img_path, dest_img_path)
+            elif row_img_transforms:
+                for ts in row_img_transforms:
+                    processing_failures.append(
+                        {
+                            "suggestion_id": ts["id"],
+                            "record_id": rec.record_id,
+                            "image_path": rec.relative_path or rec.filename,
+                            "action": ts["recommended_action"],
+                            "error": f"Source image file for '{rec.relative_path or rec.filename}' is missing or unreadable on disk.",
+                        }
+                    )
 
             if dest_img_path is not None and dest_img_path.is_file():
                 decl_ext = (
@@ -975,6 +1046,80 @@ def _materialize_and_evaluate_cleaned_zip(
                     bundle_id=dataset.stored_bundle_id,
                     thumb_key=f"eval_tmp_{idx_rec}",
                     declared_extension=decl_ext or "",
+                )
+                final_w = meta.get("width")
+                final_h = meta.get("height")
+                final_dims_str = f"{final_w}x{final_h}" if final_w and final_h else None
+                final_qm = dict(meta.get("quality_metrics") or {})
+                cleaned_img_url = (
+                    f"/api/image-analysis/{run_id}/cleaned/records/{rec.record_id}/image"
+                    if run_id is not None
+                    else None
+                )
+                orig_img_url = f"/api/image-datasets/{dataset.id}/records/{rec.record_id}/thumbnail?full=true"
+
+                if rep_sugg is not None:
+                    processing_results_by_sugg[rep_sugg["id"]] = {
+                        "processing_status": "applied",
+                        "processing_error": None,
+                        "correction_method": "Replacement image upload",
+                        "before_dimensions": orig_dims_str,
+                        "after_dimensions": final_dims_str,
+                        "before_metrics": orig_qm,
+                        "after_metrics": final_qm,
+                        "original_image_path": rec.relative_path or rec.filename,
+                        "cleaned_image_path": new_rel_path,
+                        "original_image_url": orig_img_url,
+                        "cleaned_image_url": cleaned_img_url,
+                    }
+
+                for sr in step_records:
+                    ts = sr["suggestion"]
+                    t_act = sr["action"]
+                    after_display = final_dims_str or ts.get("edited_value") or ts.get("suggested_value") or sr["step_after_dimensions"]
+                    proc_info = {
+                        "processing_status": "applied",
+                        "processing_error": None,
+                        "correction_method": sr["correction_method"],
+                        "before_dimensions": sr["before_dimensions"],
+                        "after_dimensions": final_dims_str or sr["step_after_dimensions"],
+                        "before_metrics": orig_qm,
+                        "after_metrics": final_qm,
+                        "original_image_path": rec.relative_path or rec.filename,
+                        "cleaned_image_path": new_rel_path,
+                        "original_image_url": orig_img_url,
+                        "cleaned_image_url": cleaned_img_url,
+                    }
+                    processing_results_by_sugg[ts["id"]] = proc_info
+                    changes_summary.append(
+                        {
+                            "suggestion_id": ts["id"],
+                            "record_id": rec.record_id,
+                            "row_number": rec.row_number,
+                            "action": t_act,
+                            "correction_method": sr["correction_method"],
+                            "before": ts.get("original_value") or sr["before_dimensions"],
+                            "after": after_display,
+                            "before_dimensions": sr["before_dimensions"],
+                            "after_dimensions": proc_info["after_dimensions"],
+                            "processing_status": "applied",
+                        }
+                    )
+
+                cleaned_manifest_records.append(
+                    {
+                        "record_id": rec.record_id,
+                        "row_number": len(kept_records) + 1,
+                        "relative_path": new_rel_path,
+                        "filename": new_filename,
+                        "width": final_w,
+                        "height": final_h,
+                        "dimensions": final_dims_str,
+                        "detected_format": meta.get("detected_format"),
+                        "color_mode": meta.get("color_mode"),
+                        "file_size": int(meta.get("file_size", 0)),
+                        "quality_metrics": final_qm,
+                    }
                 )
                 kept_records.append(
                     PreprocessedImageRecord(
@@ -990,8 +1135,8 @@ def _materialize_and_evaluate_cleaned_zip(
                         file_size=int(meta.get("file_size", 0)),
                         sha256_hash=meta.get("sha256_hash"),
                         phash=meta.get("phash"),
-                        width=meta.get("width"),
-                        height=meta.get("height"),
+                        width=final_w,
+                        height=final_h,
                         aspect_ratio=meta.get("aspect_ratio"),
                         detected_format=meta.get("detected_format"),
                         declared_extension=decl_ext,
@@ -1001,7 +1146,7 @@ def _materialize_and_evaluate_cleaned_zip(
                         text_value=new_text,
                         error_reason=meta.get("error_reason"),
                         raw_record=row_meta,
-                        quality_metrics=dict(meta.get("quality_metrics") or {}),
+                        quality_metrics=final_qm,
                     )
                 )
             else:
@@ -1051,6 +1196,18 @@ def _materialize_and_evaluate_cleaned_zip(
                     writer.writerow(row)
                 meta_out_path.write_text(buf.getvalue(), encoding="utf-8")
 
+        if processing_failures:
+            return (
+                b"",
+                len(kept_records),
+                0,
+                removed_count,
+                replaced_count,
+                changes_summary,
+                {"processing_failures": processing_failures},
+                processing_results_by_sugg,
+            )
+
         manifest_path = cleaned_images_dir / "cleaned_manifest.json"
         manifest_path.write_text(
             json.dumps(
@@ -1058,15 +1215,26 @@ def _materialize_and_evaluate_cleaned_zip(
                     "dataset": dataset.filename,
                     "dataset_mode": dataset.dataset_mode,
                     "dataset_version": dataset_version,
+                    "cleaned_dir_name": cleaned_dir_name,
                     "total_records": len(kept_records),
                     "removed_count": removed_count,
                     "replaced_count": replaced_count,
+                    "processed_count": processed_count,
                     "changes_count": len(changes_summary),
+                    "changes_summary": changes_summary,
+                    "records": cleaned_manifest_records,
                 },
                 indent=2,
             ),
             encoding="utf-8",
         )
+
+        # Persist separated cleaned image files on disk (without touching originals) for before/after serving
+        if cleaned_dir_name:
+            persistent_dir = resolve_safe_cleaned_image_dir(cleaned_dir_name)
+            if persistent_dir.exists():
+                shutil.rmtree(persistent_dir, ignore_errors=True)
+            shutil.copytree(cleaned_images_dir, persistent_dir)
 
         # Re-evaluate using exact same pipeline rules & thresholds
         eval_ds = PreprocessedImageDataset(
@@ -1109,6 +1277,8 @@ def _materialize_and_evaluate_cleaned_zip(
             removed_count=removed_count,
             replaced_count=replaced_count,
         )
+        if cleaned_dir_name:
+            after_eval["cleaned_dir_name"] = cleaned_dir_name
 
         # Package cleaned_images_dir into ZIP bytes
         zip_buf = io.BytesIO()
@@ -1127,6 +1297,7 @@ def _materialize_and_evaluate_cleaned_zip(
             replaced_count,
             changes_summary,
             after_eval,
+            processing_results_by_sugg,
         )
 
 
@@ -1193,6 +1364,7 @@ def apply_approved_image_corrections(
     version_num = existing_export_count + 1
     stem = Path(dataset_snapshot.filename).stem
     clean_display_name = f"cleaned_v{version_num}_{stem}.zip"[:255]
+    cleaned_dir_name = f"img_run_{run_id}_v{version_num}"
 
     (
         zip_bytes,
@@ -1202,6 +1374,7 @@ def apply_approved_image_corrections(
         replaced_count,
         changes_summary,
         after_eval,
+        processing_results_by_sugg,
     ) = _materialize_and_evaluate_cleaned_zip(
         dataset=dataset_snapshot,
         db_records=db_records,
@@ -1209,7 +1382,49 @@ def apply_approved_image_corrections(
         run_config=run_config,
         dataset_version=f"v{version_num}",
         export_filename=clean_display_name,
+        run_id=run_id,
+        cleaned_dir_name=cleaned_dir_name,
     )
+
+    if isinstance(after_eval, dict) and after_eval.get("processing_failures"):
+        failures = after_eval["processing_failures"]
+        fail_db = session_factory()
+        try:
+            for fail in failures:
+                fsugg = (
+                    fail_db.query(ImageCorrectionSuggestion)
+                    .filter(
+                        ImageCorrectionSuggestion.id == fail["suggestion_id"],
+                        ImageCorrectionSuggestion.image_analysis_run_id == run_id,
+                    )
+                    .first()
+                )
+                if fsugg is not None:
+                    ev = dict(fsugg.evidence or {})
+                    ev["processing_result"] = {
+                        "processing_status": "failed",
+                        "processing_error": fail["error"],
+                    }
+                    fsugg.evidence = ev
+                    fail_db.add(
+                        ImageCorrectionDecision(
+                            suggestion_id=fsugg.id,
+                            image_analysis_run_id=run_id,
+                            user_id=user_id,
+                            decision="processing_failed",
+                            before_value=fsugg.original_value or fsugg.image_path,
+                            after_value="failed",
+                            notes=fail["error"],
+                        )
+                    )
+            fail_db.commit()
+        finally:
+            fail_db.close()
+        err_msg = "; ".join(f["error"] for f in failures[:3])
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Image correction processing failed (statuses kept non-applied): {err_msg}",
+        )
 
     stored_cleaned_name, _ = save_cleaned_file(zip_bytes, "zip")
 
@@ -1257,6 +1472,16 @@ def apply_approved_image_corrections(
 
         now = datetime.now(timezone.utc)
         for sugg in fresh_approved:
+            proc_res = processing_results_by_sugg.get(sugg.id)
+            if proc_res is not None:
+                ev = dict(sugg.evidence or {})
+                proc_res_copy = dict(proc_res)
+                proc_res_copy["export_id"] = export_record.id
+                proc_res_copy["applied_at"] = now.isoformat()
+                if proc_res_copy.get("cleaned_image_url"):
+                    proc_res_copy["cleaned_image_url"] = f"{proc_res_copy['cleaned_image_url']}?export_id={export_record.id}"
+                ev["processing_result"] = proc_res_copy
+                sugg.evidence = ev
             sugg.status = "applied"
             sugg.applied_at = now
             write_db.add(
@@ -1266,8 +1491,17 @@ def apply_approved_image_corrections(
                     user_id=user_id,
                     decision="applied",
                     before_value=sugg.original_value or sugg.image_path,
-                    after_value=sugg.replacement_filename or sugg.edited_value or sugg.suggested_value or sugg.recommended_action,
-                    notes=f"Applied in export '{clean_display_name}'",
+                    after_value=(
+                        (proc_res or {}).get("after_dimensions")
+                        or sugg.replacement_filename
+                        or sugg.edited_value
+                        or sugg.suggested_value
+                        or sugg.recommended_action
+                    ),
+                    notes=(
+                        f"Applied via {(proc_res or {}).get('correction_method') or sugg.recommended_action} "
+                        f"in export '{clean_display_name}'"
+                    ),
                 )
             )
 
@@ -1316,6 +1550,7 @@ def apply_approved_image_corrections(
     except Exception:
         write_db.rollback()
         delete_cleaned_file(stored_cleaned_name)
+        delete_cleaned_image_dir(cleaned_dir_name)
         raise
     finally:
         write_db.close()
@@ -1393,10 +1628,12 @@ def undo_image_corrections(
     db.rollback()
 
     new_stored_cleaned: Optional[str] = None
-    rebuilt_tuple: Optional[Tuple[bytes, int, int, int, int, List[Dict[str, Any]], Dict[str, Any]]] = None
+    rebuilt_tuple: Optional[Tuple[Any, ...]] = None
     rebuilt_name: Optional[str] = None
+    rebuilt_dir_name: Optional[str] = None
     if remaining_snaps:
         rebuilt_name = f"cleaned_v{existing_export_count + 1}_{Path(dataset_snap.filename).stem}.zip"[:255]
+        rebuilt_dir_name = f"img_run_{run_id}_v{existing_export_count + 1}"
         rebuilt_tuple = _materialize_and_evaluate_cleaned_zip(
             dataset=dataset_snap,
             db_records=db_records,
@@ -1404,6 +1641,8 @@ def undo_image_corrections(
             run_config=run_config,
             dataset_version=f"v{existing_export_count + 1}",
             export_filename=rebuilt_name,
+            run_id=run_id,
+            cleaned_dir_name=rebuilt_dir_name,
         )
         new_stored_cleaned, _ = save_cleaned_file(rebuilt_tuple[0], "zip")
 
@@ -1426,6 +1665,9 @@ def undo_image_corrections(
         for s in reverted_rows:
             s.status = target_status
             s.applied_at = None
+            ev_rev = dict(s.evidence or {})
+            ev_rev.pop("processing_result", None)
+            s.evidence = ev_rev
             write_db.add(
                 ImageCorrectionDecision(
                     suggestion_id=s.id,
@@ -1455,7 +1697,7 @@ def undo_image_corrections(
         exports_eval_map = dict(quality_eval.get("exports") or {})
 
         if remaining_snaps and new_stored_cleaned and rebuilt_tuple is not None:
-            zip_bytes, tot_rec, tot_img, rem_c, rep_c, chg_sum, rebuilt_after = rebuilt_tuple
+            zip_bytes, tot_rec, tot_img, rem_c, rep_c, chg_sum, rebuilt_after, _rebuilt_proc = rebuilt_tuple
             new_export_obj = ImageCleanedExport(
                 image_analysis_run_id=run_id,
                 image_dataset_id=dataset_snap.id,
@@ -1523,6 +1765,8 @@ def undo_image_corrections(
         write_db.rollback()
         if new_stored_cleaned:
             delete_cleaned_file(new_stored_cleaned)
+        if rebuilt_dir_name:
+            delete_cleaned_image_dir(rebuilt_dir_name)
         raise
     finally:
         write_db.close()

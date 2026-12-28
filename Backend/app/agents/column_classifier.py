@@ -54,29 +54,133 @@ _PHONE_DIGITS_RE = re.compile(r"\d")
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-_ALPHANUM_ID_RE = re.compile(r"^[A-Za-z]{1,6}[-_#]?\d{2,12}$")
+_ALPHANUM_ID_RE = re.compile(r"^[A-Za-z]{1,6}[-_#]?\d{1,12}$")
+_LEADING_ZERO_CODE_RE = re.compile(r"^0\d{2,15}$")
+_PURE_INT_DIGITS_RE = re.compile(r"^\d{1,18}$")
+_SCI_NUM_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?[eE][+-]?\d+$")
+_UNIT_NUMBER_RE = re.compile(
+    r"^[+-]?\d+(?:[.,]\d+)?\s*(?:kg|kgs|g|mg|lb|lbs|oz|cm|mm|m|km|ft|in|yr|yrs|hr|hrs|min|sec|ms|px|mb|gb|tb|usd|eur|inr|gbp)$",
+    re.IGNORECASE,
+)
+_CURRENCY_NUM_RE = re.compile(r"^[$€£₹]\s*[-+]?\d[\d,]*(?:\.\d+)?$")
 _DATE_SHAPE_RE = re.compile(
     r"^(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|"
     r"[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{2,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{2,4})"
     r"(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
 )
 
-_ID_TOKENS = {
+_POSTAL_COL_TOKENS = {"zip", "zipcode", "postal", "pincode"}
+_POSTAL_COL_HINT_RE = re.compile(
+    r"(^|_)(zip|zipcode|zip_code|postal|postal_code|pincode|pin_code)($|_)",
+    re.IGNORECASE,
+)
+
+_STRONG_ID_TOKENS = {
     "id",
     "uid",
     "uuid",
     "guid",
-    "code",
     "sku",
+    "upc",
+    "ean",
+    "asin",
+    "isbn",
+    "issn",
     "ssn",
+    "vin",
+    "iban",
+    "bic",
+    "mrn",
+    "npi",
+    "ein",
+    "tin",
+    "pnr",
+    "ticket",
+    "serial",
     "passport",
-    "key",
-    "ref",
+    "license",
+    "licence",
+    "tracking",
+    "invoice",
+    "voucher",
+    "coupon",
+    "badge",
+    "folio",
+    "policy",
+    "claim",
+    "postal",
+    "postal_code",
+    "zip",
+    "zipcode",
+    "pincode",
+    "pin_code",
+    "account",
+    "acct",
+    "txn",
+    "transaction",
     "reference",
     "identifier",
+    "routing",
+    "cabin",
     "account_no",
     "order_no",
     "invoice_no",
+}
+_GENERIC_REF_TOKENS = {
+    "code",
+    "key",
+    "ref",
+    "no",
+    "num",
+    "number",
+    "token",
+    "index",
+    "seq",
+    "batch",
+    "lot",
+    "bin",
+    "seat",
+    "gate",
+    "flight",
+}
+_ID_TOKENS = _STRONG_ID_TOKENS | {"code", "key", "ref"}
+_PROSE_CODE_STOPWORDS = {
+    "the",
+    "and",
+    "for",
+    "with",
+    "from",
+    "into",
+    "this",
+    "that",
+    "is",
+    "are",
+    "was",
+    "were",
+    "not",
+    "none",
+    "null",
+    "nan",
+    "unknown",
+    "missing",
+    "invalid",
+    "error",
+    "bad",
+    "n/a",
+    "na",
+    "year",
+    "years",
+    "month",
+    "months",
+    "day",
+    "days",
+    "hour",
+    "hours",
+    "item",
+    "items",
+    "unit",
+    "units",
+    "per",
 }
 _EMAIL_TOKENS = {"email", "e_mail", "mail", "email_address"}
 _PHONE_TOKENS = {"phone", "mobile", "tel", "telephone", "cell", "contact", "fax", "phone_number"}
@@ -148,6 +252,9 @@ _NUMERIC_MEASURE_TOKENS = {
     "ratio",
     "weight",
     "height",
+    "width",
+    "length",
+    "depth",
     "quantity",
     "qty",
     "count",
@@ -156,10 +263,38 @@ _NUMERIC_MEASURE_TOKENS = {
     "tax",
     "discount",
     "spend",
+    "fare",
+    "fee",
     "miles",
     "distance",
     "temp",
     "temperature",
+    "pct",
+    "percent",
+    "percentage",
+    "margin",
+    "bmi",
+    "latitude",
+    "longitude",
+    "lat",
+    "lon",
+    "lng",
+    "volume",
+    "area",
+    "speed",
+    "population",
+    "units",
+    "items",
+    "orders",
+    "points",
+    "stars",
+    "rating",
+    "rank",
+    "year",
+    "years",
+    "siblings",
+    "parents",
+    "children",
 }
 _BOOL_STR_VALUES = {"true", "false", "yes", "no", "y", "n", "t", "f"}
 _BOOL_ALL_TOKENS = _BOOL_STR_VALUES | {"0", "1", "0.0", "1.0"}
@@ -212,6 +347,55 @@ def _parse_numeric_series(series: pd.Series, mask: Optional[pd.Series] = None) -
     return valid_nums, non_numeric_count
 
 
+def is_structured_identifier_value(val: str) -> bool:
+    """
+    Domain-independent recognizer for structured alphanumeric / punctuation-delimited
+    identifiers, tickets, product codes, tracking numbers, and postal codes.
+    Excludes calendar dates, emails, phone numbers, scientific floats, and prose.
+    """
+    s = str(val or "").strip()
+    if not s or len(s) < 2 or len(s) > 42:
+        return False
+    if any(ch in s for ch in ("?", "!", ";", ",")):
+        return False
+    if _EMAIL_RE.match(s) or _DATE_SHAPE_RE.match(s) or _SCI_NUM_RE.match(s) or _CURRENCY_NUM_RE.match(s):
+        return False
+    if _UNIT_NUMBER_RE.match(s):
+        return False
+
+    has_letter = bool(re.search(r"[A-Za-z]", s))
+    has_digit = bool(re.search(r"\d", s))
+    if not (has_letter and has_digit):
+        return False
+
+    # Purely numeric formatting with surrounding phone punctuation without letters already fails has_letter.
+    tokens = s.split()
+    if len(tokens) > 4:
+        return False
+    if len(tokens) == 1:
+        return bool(re.fullmatch(r"[A-Za-z0-9._/\-#:]+", s))
+
+    # Multi-token compact code (e.g. "PC 17599", "A/5 21171", "STON/O 2. 3101282", "SW1A 1AA", "B96 B98")
+    for tok in tokens:
+        if len(tok) > 16 or not re.fullmatch(r"[A-Za-z0-9._/\-#:]+", tok):
+            return False
+        if tok.lower() in _PROSE_CODE_STOPWORDS:
+            return False
+        if tok.isalpha() and tok.islower() and len(tok) > 3:
+            # Lowercase multi-letter words inside multi-token phrases indicate text rather than codes
+            return False
+    return True
+
+
+def _is_integer_valued_series(series: pd.Series) -> bool:
+    if series.empty:
+        return False
+    arr = series.dropna().to_numpy(dtype=float)
+    if arr.size == 0:
+        return False
+    return bool(np.all(np.isfinite(arr) & (arr == np.floor(arr))))
+
+
 def _format_num(val: float) -> str:
     if pd.isna(val) or not np.isfinite(val):
         return "0"
@@ -223,8 +407,10 @@ def _format_num(val: float) -> str:
 
 def classify_column(df: pd.DataFrame, col_name: str) -> Dict[str, Any]:
     """
-    Classify a column into one of the 7 semantic types using name tokens,
-    Pandas dtype, value patterns, cardinality, and uniqueness.
+    Classify a column into one of the 7 semantic types using multiple domain-independent
+    signals: column name tokens, Pandas dtype, value format/patterns, numeric parseability,
+    cardinality/uniqueness, leading-zero preservation, and text characteristics.
+    Returns backward-compatible metadata plus confidence, ambiguity, and signal diagnostics.
     """
     series = df[col_name]
     mask = is_missing_mask(series)
@@ -239,57 +425,116 @@ def classify_column(df: pd.DataFrame, col_name: str) -> Dict[str, Any]:
     nunique = len(set(str_vals)) if str_vals else 0
     uniqueness_ratio = round(nunique / max(1, valid_count), 4) if valid_count > 0 else 0.0
 
+    is_native_numeric = bool(pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series))
+    is_object_or_str = bool(pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series))
+    has_measure_name = bool(token_set & _NUMERIC_MEASURE_TOKENS)
+    has_postal_name = bool(_POSTAL_COL_HINT_RE.search(col_lower) or (token_set & _POSTAL_COL_TOKENS))
+    has_strong_id_name = bool(
+        col_lower == "id"
+        or col_lower.endswith("_id")
+        or (col_lower.endswith("id") and len(tokens) >= 1 and tokens[-1] == "id")
+        or (token_set & _STRONG_ID_TOKENS)
+    )
+    has_generic_ref_name = bool(token_set & _GENERIC_REF_TOKENS)
+    has_id_name = has_strong_id_name or has_generic_ref_name
+
+    def _result(
+        sem_type: str,
+        reason: str,
+        *,
+        is_mixed_type: bool = False,
+        confidence: float = 0.90,
+        is_ambiguous: bool = False,
+        ambiguity_reason: Optional[str] = None,
+        candidate_types: Optional[List[str]] = None,
+        signals: Optional[Dict[str, Any]] = None,
+        contact_subtype: Optional[str] = None,
+        identifier_subtype: Optional[str] = None,
+        non_numeric_count: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "column": col_name,
+            "semantic_type": sem_type,
+            "pandas_dtype": str(series.dtype),
+            "valid_count": valid_count,
+            "nunique": nunique,
+            "uniqueness_ratio": uniqueness_ratio,
+            "is_mixed_type": is_mixed_type,
+            "confidence": round(float(confidence), 2),
+            "is_ambiguous": bool(is_ambiguous),
+            "ambiguity_reason": ambiguity_reason,
+            "candidate_types": candidate_types or [sem_type],
+            "classification_signals": signals or {},
+            "classification_reason": reason,
+        }
+        if contact_subtype is not None:
+            payload["contact_subtype"] = contact_subtype
+        if identifier_subtype is not None:
+            payload["identifier_subtype"] = identifier_subtype
+        if non_numeric_count is not None:
+            payload["non_numeric_count"] = non_numeric_count
+        return payload
+
     # 1. Handle 100% missing columns deterministically from dtype & column name
     if valid_count == 0:
         if pd.api.types.is_datetime64_any_dtype(series) or bool(token_set & _DATE_TOKENS):
-            sem_type = "Date / DateTime"
-            reason = "Column dtype/name indicates temporal data (100% missing)."
-        elif token_set & (_EMAIL_TOKENS | _PHONE_TOKENS):
-            sem_type = "Email / Phone"
-            reason = "Column name indicates contact information (100% missing)."
-        elif (
-            col_lower.endswith("_id")
-            or col_lower == "id"
-            or bool(token_set & _ID_TOKENS)
-        ):
-            sem_type = "Identifier (ID)"
-            reason = "Column name indicates record identifier (100% missing)."
-        elif (
+            return _result(
+                "Date / DateTime",
+                "Column dtype/name indicates temporal data (100% missing).",
+                confidence=0.82,
+            )
+        if token_set & (_EMAIL_TOKENS | _PHONE_TOKENS):
+            return _result(
+                "Email / Phone",
+                "Column name indicates contact information (100% missing).",
+                confidence=0.82,
+            )
+        if has_postal_name or has_strong_id_name or (has_generic_ref_name and not has_measure_name):
+            return _result(
+                "Identifier (ID)",
+                "Column name indicates record/reference identifier (100% missing).",
+                confidence=0.80 if has_strong_id_name else 0.65,
+                is_ambiguous=not has_strong_id_name,
+                identifier_subtype="postal_code" if has_postal_name else None,
+            )
+        if (
             pd.api.types.is_bool_dtype(series)
             or col_lower.startswith(_BOOL_PREFIXES)
             or bool(token_set & _BOOL_TOKENS)
         ):
-            sem_type = "Boolean"
-            reason = "Column dtype/name indicates boolean flag (100% missing)."
-        elif token_set & _FREETEXT_TOKENS:
-            sem_type = "Free-text"
-            reason = "Column name indicates descriptive free-text field (100% missing)."
-        elif (
-            pd.api.types.is_numeric_dtype(series)
-            or bool(token_set & _NUMERIC_MEASURE_TOKENS)
-        ):
-            sem_type = "Numerical"
-            reason = "Column dtype/name indicates numerical measurement (100% missing)."
-        else:
-            sem_type = "Categorical"
-            reason = "Column has 100% missing values; defaulted to Categorical."
+            return _result(
+                "Boolean",
+                "Column dtype/name indicates boolean flag (100% missing).",
+                confidence=0.82,
+            )
+        if token_set & _FREETEXT_TOKENS:
+            return _result(
+                "Free-text",
+                "Column name indicates descriptive free-text field (100% missing).",
+                confidence=0.80,
+            )
+        if is_native_numeric or has_measure_name:
+            return _result(
+                "Numerical",
+                "Column dtype/name indicates numerical measurement (100% missing).",
+                confidence=0.82,
+            )
+        return _result(
+            "Categorical",
+            "Column has 100% missing values; defaulted to Categorical pending non-null data.",
+            confidence=0.50,
+            is_ambiguous=True,
+            ambiguity_reason="100% missing values with generic column name; semantic type cannot be verified from data.",
+            candidate_types=["Categorical", "Free-text", "Numerical"],
+        )
 
-        return {
-            "column": col_name,
-            "semantic_type": sem_type,
-            "pandas_dtype": str(series.dtype),
-            "valid_count": 0,
-            "nunique": 0,
-            "uniqueness_ratio": 0.0,
-            "is_mixed_type": False,
-            "classification_reason": reason,
-        }
-
-    # 2. Email / Phone detection (exclude date-formatted strings from phone pattern matching)
+    # 2. Email / Phone detection (exclude date-formatted and letter+digit code strings from phone pattern matching)
     email_hits = sum(1 for v in str_vals if _EMAIL_RE.match(v))
     phone_hits = 0
     for v in str_vals:
         if _DATE_SHAPE_RE.match(v):
+            continue
+        if re.search(r"[A-Za-z]", v):
             continue
         digits = _PHONE_DIGITS_RE.findall(v)
         has_phone_sep = any(ch in v for ch in ("+", "-", "(", ")"))
@@ -301,210 +546,329 @@ def classify_column(df: pd.DataFrame, col_name: str) -> Dict[str, Any]:
     email_ratio = email_hits / valid_count
     phone_ratio = phone_hits / valid_count
     if email_ratio >= 0.6 or (bool(token_set & _EMAIL_TOKENS) and email_ratio >= 0.3):
-        return {
-            "column": col_name,
-            "semantic_type": "Email / Phone",
-            "contact_subtype": "email",
-            "pandas_dtype": str(series.dtype),
-            "valid_count": valid_count,
-            "nunique": nunique,
-            "uniqueness_ratio": uniqueness_ratio,
-            "is_mixed_type": email_hits < valid_count,
-            "classification_reason": f"{email_hits}/{valid_count} valid value(s) match email format.",
-        }
+        return _result(
+            "Email / Phone",
+            f"{email_hits}/{valid_count} valid value(s) match email format.",
+            contact_subtype="email",
+            is_mixed_type=email_hits < valid_count,
+            confidence=min(0.99, 0.72 + 0.27 * email_ratio),
+            signals={"email_ratio": round(email_ratio, 3)},
+        )
     if phone_ratio >= 0.6 or (bool(token_set & _PHONE_TOKENS) and phone_ratio >= 0.3):
-        return {
-            "column": col_name,
-            "semantic_type": "Email / Phone",
-            "contact_subtype": "phone",
-            "pandas_dtype": str(series.dtype),
-            "valid_count": valid_count,
-            "nunique": nunique,
-            "uniqueness_ratio": uniqueness_ratio,
-            "is_mixed_type": phone_hits < valid_count,
-            "classification_reason": f"{phone_hits}/{valid_count} valid value(s) match phone number patterns.",
-        }
+        return _result(
+            "Email / Phone",
+            f"{phone_hits}/{valid_count} valid value(s) match phone number patterns.",
+            contact_subtype="phone",
+            is_mixed_type=phone_hits < valid_count,
+            confidence=min(0.98, 0.70 + 0.28 * phone_ratio),
+            signals={"phone_ratio": round(phone_ratio, 3)},
+        )
 
     # 3. Date / DateTime detection
     if pd.api.types.is_datetime64_any_dtype(series):
-        return {
-            "column": col_name,
-            "semantic_type": "Date / DateTime",
-            "pandas_dtype": str(series.dtype),
-            "valid_count": valid_count,
-            "nunique": nunique,
-            "uniqueness_ratio": uniqueness_ratio,
-            "is_mixed_type": False,
-            "classification_reason": "Pandas datetime64 dtype detected.",
-        }
+        return _result(
+            "Date / DateTime",
+            "Pandas datetime64 dtype detected.",
+            confidence=0.99,
+            signals={"pandas_datetime": True},
+        )
 
     date_pattern_hits = sum(1 for v in str_vals if _DATE_SHAPE_RE.match(v))
-    if date_pattern_hits / valid_count >= 0.6 or (
-        bool(token_set & _DATE_TOKENS) and date_pattern_hits > 0
-    ):
-        parsed_dates = pd.to_datetime(
-    pd.Series(str_vals),
-    errors="coerce",
-    format="mixed",
-    utc=True
-)
+    if (
+        (date_pattern_hits / valid_count >= 0.6)
+        or (bool(token_set & _DATE_TOKENS) and date_pattern_hits > 0)
+    ) and not has_strong_id_name:
+        parsed_dates = pd.to_datetime(pd.Series(str_vals), errors="coerce", format="mixed", utc=True)
         parsed_ratio = float(parsed_dates.notna().sum()) / valid_count
         if parsed_ratio >= 0.55:
-            return {
-                "column": col_name,
-                "semantic_type": "Date / DateTime",
-                "pandas_dtype": str(series.dtype),
-                "valid_count": valid_count,
-                "nunique": nunique,
-                "uniqueness_ratio": uniqueness_ratio,
-                "is_mixed_type": int(parsed_dates.notna().sum()) < valid_count,
-                "classification_reason": f"{int(parsed_dates.notna().sum())}/{valid_count} values parse as dates/timestamps.",
-            }
+            return _result(
+                "Date / DateTime",
+                f"{int(parsed_dates.notna().sum())}/{valid_count} values parse as dates/timestamps.",
+                is_mixed_type=int(parsed_dates.notna().sum()) < valid_count,
+                confidence=min(0.98, 0.65 + 0.33 * parsed_ratio),
+                signals={"date_pattern_ratio": round(date_pattern_hits / valid_count, 3), "date_parse_ratio": round(parsed_ratio, 3)},
+            )
 
     # 4. Boolean detection
     lower_set = {v.lower() for v in str_vals}
     has_bool_name = col_lower.startswith(_BOOL_PREFIXES) or bool(token_set & _BOOL_TOKENS)
-    if pd.api.types.is_bool_dtype(series) or (
-        lower_set.issubset(_BOOL_STR_VALUES) and len(lower_set) <= 2
-    ) or (
-        has_bool_name and lower_set.issubset(_BOOL_ALL_TOKENS) and len(lower_set) <= 2
+    if (
+        pd.api.types.is_bool_dtype(series)
+        or (lower_set.issubset(_BOOL_STR_VALUES) and len(lower_set) <= 2)
+        or (has_bool_name and lower_set.issubset(_BOOL_ALL_TOKENS) and len(lower_set) <= 2)
     ):
-        return {
-            "column": col_name,
-            "semantic_type": "Boolean",
-            "pandas_dtype": str(series.dtype),
-            "valid_count": valid_count,
-            "nunique": nunique,
-            "uniqueness_ratio": uniqueness_ratio,
-            "is_mixed_type": False,
-            "classification_reason": f"Binary boolean domain detected ({sorted(lower_set)}).",
-        }
+        return _result(
+            "Boolean",
+            f"Binary boolean domain detected ({sorted(lower_set)}).",
+            confidence=0.96,
+            signals={"boolean_domain": sorted(lower_set)},
+        )
 
-    # 5. Identifier (ID) detection — checked BEFORE Numerical so integer IDs like customer_id are caught
-    has_id_name = (
-        col_lower == "id"
-        or col_lower.endswith("_id")
-        or col_lower.endswith("id") and len(tokens) >= 1 and tokens[-1] == "id"
-        or bool(token_set & _ID_TOKENS)
-    )
+    # 5. Multi-signal pattern & numeric parseability analysis
     uuid_hits = sum(1 for v in str_vals if _UUID_RE.match(v))
-    alnum_id_hits = sum(1 for v in str_vals if _ALPHANUM_ID_RE.match(v))
+    alnum_code_hits = sum(1 for v in str_vals if is_structured_identifier_value(v))
+    leading_zero_hits = sum(1 for v in str_vals if _LEADING_ZERO_CODE_RE.match(v))
     parsed_nums, non_numeric_cnt = _parse_numeric_series(series, mask)
+    numeric_ratio = len(parsed_nums) / max(1, valid_count)
     is_integer_like = (
         len(parsed_nums) == valid_count
         and valid_count > 0
         and bool(((parsed_nums % 1) == 0).all())
     )
+    has_decimal_fraction = len(parsed_nums) > 0 and bool(((parsed_nums % 1) != 0).any())
 
-    if uuid_hits / valid_count >= 0.7 or (
-        alnum_id_hits / valid_count >= 0.7 and uniqueness_ratio >= 0.6
-    ):
-        return {
-            "column": col_name,
-            "semantic_type": "Identifier (ID)",
-            "pandas_dtype": str(series.dtype),
-            "valid_count": valid_count,
-            "nunique": nunique,
-            "uniqueness_ratio": uniqueness_ratio,
-            "is_mixed_type": False,
-            "classification_reason": "Formatted ID/UUID tokens with high uniqueness detected.",
-        }
+    non_num_code_hits = 0
+    if is_object_or_str and non_numeric_cnt > 0:
+        for v in str_vals:
+            v_clean = v.replace(",", "")
+            if pd.isna(pd.to_numeric(v_clean, errors="coerce")) and is_structured_identifier_value(v):
+                non_num_code_hits += 1
+    code_among_non_num_ratio = non_num_code_hits / max(1, non_numeric_cnt)
 
-    if has_id_name and not (token_set & _NUMERIC_MEASURE_TOKENS):
-        if is_integer_like or (alnum_id_hits / valid_count >= 0.5) or uniqueness_ratio >= 0.5:
-            return {
-                "column": col_name,
-                "semantic_type": "Identifier (ID)",
-                "pandas_dtype": str(series.dtype),
-                "valid_count": valid_count,
-                "nunique": nunique,
-                "uniqueness_ratio": uniqueness_ratio,
-                "is_mixed_type": non_numeric_cnt > 0 and is_integer_like is False,
-                "classification_reason": (
-                    f"Column name '{col_name}' indicates an identifier with "
-                    f"{round(uniqueness_ratio * 100, 1)}% unique values (not treated as numerical measurement)."
+    uuid_ratio = uuid_hits / valid_count
+    alnum_code_ratio = alnum_code_hits / valid_count
+    leading_zero_ratio = leading_zero_hits / valid_count
+
+    base_signals = {
+        "numeric_parse_ratio": round(numeric_ratio, 3),
+        "uuid_ratio": round(uuid_ratio, 3),
+        "alphanumeric_code_ratio": round(alnum_code_ratio, 3),
+        "leading_zero_ratio": round(leading_zero_ratio, 3),
+        "code_among_non_numeric_ratio": round(code_among_non_num_ratio, 3),
+        "uniqueness_ratio": uniqueness_ratio,
+        "has_id_name": has_id_name,
+        "has_measure_name": has_measure_name,
+    }
+
+    # 5a. Postal / ZIP Code columns (must not be treated as numeric measures even when numeric digits)
+    avg_char_len = sum(len(v) for v in str_vals) / max(1, len(str_vals))
+    avg_word_count = sum(len(v.split()) for v in str_vals) / max(1, len(str_vals))
+    if has_postal_name and avg_char_len <= 16 and not has_decimal_fraction:
+        return _result(
+            "Identifier (ID)",
+            f"Postal/ZIP code field '{col_name}' classified as Identifier (preserving leading zeros and alphanumeric formats).",
+            identifier_subtype="postal_code",
+            confidence=0.93,
+            signals=base_signals,
+        )
+
+    # 5b. UUID & High-Proportion Structured Alphanumeric Identifiers
+    if uuid_ratio >= 0.6:
+        return _result(
+            "Identifier (ID)",
+            f"{uuid_hits}/{valid_count} value(s) match UUID identifier syntax.",
+            identifier_subtype="uuid",
+            confidence=0.98,
+            signals=base_signals,
+        )
+
+    if alnum_code_ratio >= 0.50:
+        if uniqueness_ratio >= 0.40 or has_strong_id_name or valid_count <= 4:
+            ambig = uniqueness_ratio < 0.45 and not has_strong_id_name
+            return _result(
+                "Identifier (ID)",
+                f"{alnum_code_hits}/{valid_count} value(s) match structured alphanumeric identifier patterns.",
+                identifier_subtype="alphanumeric_code",
+                confidence=0.90 if not ambig else 0.72,
+                is_ambiguous=ambig,
+                ambiguity_reason=(
+                    "Structured alphanumeric codes repeat moderately across rows without an explicit primary ID name."
+                    if ambig
+                    else None
                 ),
-            }
+                candidate_types=["Identifier (ID)", "Categorical"] if ambig else ["Identifier (ID)"],
+                signals=base_signals,
+            )
+        return _result(
+            "Categorical",
+            f"Discrete repeated alphanumeric category/bin codes ({nunique} unique across {valid_count} rows).",
+            confidence=0.82,
+            candidate_types=["Categorical", "Identifier (ID)"],
+            signals=base_signals,
+        )
 
-    # 6. Numerical detection (native numeric OR mixed-type >= 60% numeric values)
-    numeric_ratio = len(parsed_nums) / max(1, valid_count)
+    # 5c. Leading-Zero Code Protection (never coerce strings like "00421", "02138" into floats/ints)
+    if is_object_or_str and (leading_zero_ratio >= 0.15 or (leading_zero_hits >= 2 and not has_decimal_fraction)):
+        return _result(
+            "Identifier (ID)",
+            (
+                f"Detected {leading_zero_hits} leading-zero code(s) in '{col_name}'; "
+                "classified as Identifier (ID) to preserve leading zeros and prevent numeric validation errors."
+            ),
+            identifier_subtype="leading_zero_code",
+            confidence=0.91 if not has_measure_name else 0.68,
+            is_ambiguous=has_measure_name,
+            ambiguity_reason=(
+                f"Column '{col_name}' mixes a numeric-measure name with leading-zero codes."
+                if has_measure_name
+                else None
+            ),
+            candidate_types=["Identifier (ID)", "Categorical"] if has_measure_name else ["Identifier (ID)"],
+            signals=base_signals,
+        )
+
+    # 5d. Mixed Digit-Strings + Structured Alphanumeric Codes (critical prevention against unsafe Numerical classification!)
     if (
-        pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series)
-    ) or (numeric_ratio >= 0.6 and len(parsed_nums) >= 2):
-        # Heuristic check for unnamed sequential integer IDs (>=10 rows, 100% unique ints monotonically increasing by 1)
+        is_object_or_str
+        and not has_measure_name
+        and (
+            (alnum_code_hits >= 1 and code_among_non_num_ratio >= 0.50 and not has_decimal_fraction)
+            or (alnum_code_ratio >= 0.15 and not has_decimal_fraction)
+        )
+    ):
+        is_id_likely = uniqueness_ratio >= 0.35 or has_id_name or valid_count <= 5
+        ambig = not has_strong_id_name and uniqueness_ratio < 0.50
+        chosen_type = "Identifier (ID)" if is_id_likely else "Categorical"
+        return _result(
+            chosen_type,
+            (
+                f"Column '{col_name}' mixes numeric tokens with structured alphanumeric codes "
+                f"({alnum_code_hits}/{valid_count}); treated as {chosen_type} rather than Numerical to avoid false numeric errors."
+            ),
+            identifier_subtype="alphanumeric_code" if is_id_likely else None,
+            confidence=0.84 if not ambig else 0.64,
+            is_ambiguous=ambig,
+            ambiguity_reason=(
+                f"Generic/mixed code column '{col_name}' contains both digit strings and alphanumeric codes with moderate repetition."
+                if ambig
+                else None
+            ),
+            candidate_types=["Identifier (ID)", "Categorical"] if is_id_likely else ["Categorical", "Identifier (ID)"],
+            signals=base_signals,
+        )
+
+    # 5e. Explicit Identifier Column Name (strong tokens or generic ref tokens with unique/integer codes)
+    if (has_strong_id_name and not has_measure_name) and (
+        is_integer_like or alnum_code_hits > 0 or uniqueness_ratio >= 0.35 or is_object_or_str
+    ):
+        ambig = not is_integer_like and alnum_code_hits == 0 and uniqueness_ratio < 0.45
+        return _result(
+            "Identifier (ID)",
+            (
+                f"Column name '{col_name}' indicates an identifier with "
+                f"{round(uniqueness_ratio * 100, 1)}% unique values (not treated as numerical measurement)."
+            ),
+            identifier_subtype="numeric_id" if is_integer_like else None,
+            is_mixed_type=False if alnum_code_hits > 0 else (non_numeric_cnt > 0 and not is_integer_like),
+            confidence=0.92 if not ambig else 0.66,
+            is_ambiguous=ambig,
+            ambiguity_reason=("Identifier-named column has non-integer mixed text with low uniqueness." if ambig else None),
+            signals=base_signals,
+        )
+
+    if has_generic_ref_name and not has_measure_name and not has_decimal_fraction and (
+        uniqueness_ratio >= 0.65 or alnum_code_hits > 0 or leading_zero_hits > 0
+    ):
+        return _result(
+            "Identifier (ID)",
+            f"Reference/code column '{col_name}' with {round(uniqueness_ratio * 100, 1)}% unique code values.",
+            identifier_subtype="alphanumeric_code" if alnum_code_hits > 0 else "numeric_id",
+            confidence=0.82 if uniqueness_ratio >= 0.75 else 0.68,
+            is_ambiguous=uniqueness_ratio < 0.75,
+            ambiguity_reason=(
+                f"Generic reference column '{col_name}' could represent an identifier or discrete code."
+                if uniqueness_ratio < 0.75
+                else None
+            ),
+            candidate_types=["Identifier (ID)", "Categorical"],
+            signals=base_signals,
+        )
+
+    # 6. Numerical detection (native numeric OR object column with genuine numeric parseability & non-code values)
+    min_obj_numeric_ratio = 0.60 if has_measure_name else 0.70
+    if is_native_numeric or (numeric_ratio >= min_obj_numeric_ratio and len(parsed_nums) >= 2):
+        # Heuristic check for unnamed sequential integer IDs (>=10 rows, 100% unique monotonic step +1)
         if (
             is_integer_like
             and valid_count >= 10
             and uniqueness_ratio == 1.0
-            and not (token_set & _NUMERIC_MEASURE_TOKENS)
+            and not has_measure_name
             and bool((parsed_nums.diff().dropna() == 1).all())
             and col_lower in {"index", "row_num", "rownum", "seq", "serial", "pk"}
         ):
-            return {
-                "column": col_name,
-                "semantic_type": "Identifier (ID)",
-                "pandas_dtype": str(series.dtype),
-                "valid_count": valid_count,
-                "nunique": nunique,
-                "uniqueness_ratio": uniqueness_ratio,
-                "is_mixed_type": False,
-                "classification_reason": "Strictly sequential unique integer key detected.",
-            }
+            return _result(
+                "Identifier (ID)",
+                "Strictly sequential unique integer key detected.",
+                identifier_subtype="sequential_key",
+                confidence=0.94,
+                signals=base_signals,
+            )
 
         is_mixed = non_numeric_cnt > 0 or pd.api.types.is_object_dtype(series)
+        ambig_num = bool(is_object_or_str and not has_measure_name and non_numeric_cnt > 0 and numeric_ratio < 0.85)
+        conf_num = (
+            0.96
+            if (is_native_numeric and non_numeric_cnt == 0)
+            else (0.64 if ambig_num else round(0.74 + 0.22 * numeric_ratio, 2))
+        )
         reason = (
             f"Mixed-type column with {len(parsed_nums)}/{valid_count} valid numerical values "
             f"({non_numeric_cnt} non-numeric entries ignored in numeric statistics)."
             if non_numeric_cnt > 0
             else f"Numerical measurement column ({len(parsed_nums)} finite values, dtype={series.dtype})."
         )
-        return {
-            "column": col_name,
-            "semantic_type": "Numerical",
-            "pandas_dtype": str(series.dtype),
-            "valid_count": valid_count,
-            "nunique": nunique,
-            "uniqueness_ratio": uniqueness_ratio,
-            "is_mixed_type": is_mixed,
-            "non_numeric_count": non_numeric_cnt,
-            "classification_reason": reason,
-        }
+        return _result(
+            "Numerical",
+            reason,
+            is_mixed_type=is_mixed,
+            non_numeric_count=non_numeric_cnt,
+            confidence=conf_num,
+            is_ambiguous=ambig_num,
+            ambiguity_reason=(
+                f"Object column '{col_name}' mixes numeric strings ({len(parsed_nums)}/{valid_count}) with non-numeric text under a generic name."
+                if ambig_num
+                else None
+            ),
+            candidate_types=["Numerical", "Categorical"] if ambig_num else ["Numerical"],
+            signals=base_signals,
+        )
+
+    # Guard for borderline partially-numeric generic columns (e.g. 40%-69% numbers under ambiguous column name):
+    # Never force unsafe Numerical classification!
+    if is_object_or_str and 0.40 <= numeric_ratio < min_obj_numeric_ratio and not has_measure_name:
+        return _result(
+            "Categorical",
+            (
+                f"Ambiguous mixed column '{col_name}': only {len(parsed_nums)}/{valid_count} ({round(numeric_ratio * 100, 1)}%) "
+                "values are numeric. Left as Categorical with manual review rather than forcing Numerical validation."
+            ),
+            is_mixed_type=len(parsed_nums) > 0,
+            confidence=0.52,
+            is_ambiguous=True,
+            ambiguity_reason=(
+                f"Borderline numeric parseability ({round(numeric_ratio * 100, 1)}%) without numerical measure hints; "
+                "manual confirmation needed before treating as Numerical."
+            ),
+            candidate_types=["Categorical", "Numerical", "Identifier (ID)"],
+            signals=base_signals,
+        )
 
     # 7. Free-text vs Categorical
-    avg_char_len = sum(len(v) for v in str_vals) / max(1, len(str_vals))
-    avg_word_count = sum(len(v.split()) for v in str_vals) / max(1, len(str_vals))
     has_freetext_name = bool(token_set & _FREETEXT_TOKENS)
-
     if (
         avg_char_len >= 35
         or avg_word_count >= 4.5
         or (has_freetext_name and (avg_char_len >= 12 or uniqueness_ratio >= 0.5))
         or (valid_count >= 5 and uniqueness_ratio >= 0.85 and avg_char_len >= 18)
     ):
-        return {
-            "column": col_name,
-            "semantic_type": "Free-text",
-            "pandas_dtype": str(series.dtype),
-            "valid_count": valid_count,
-            "nunique": nunique,
-            "uniqueness_ratio": uniqueness_ratio,
-            "is_mixed_type": non_numeric_cnt > 0 and len(parsed_nums) > 0,
-            "classification_reason": (
+        return _result(
+            "Free-text",
+            (
                 f"Text field with average length {round(avg_char_len, 1)} chars "
                 f"({round(avg_word_count, 1)} words) and {round(uniqueness_ratio * 100, 1)}% unique entries."
             ),
-        }
+            is_mixed_type=non_numeric_cnt > 0 and len(parsed_nums) > 0,
+            confidence=0.88,
+            signals={**base_signals, "avg_char_len": round(avg_char_len, 1), "avg_word_count": round(avg_word_count, 1)},
+        )
 
-    return {
-        "column": col_name,
-        "semantic_type": "Categorical",
-        "pandas_dtype": str(series.dtype),
-        "valid_count": valid_count,
-        "nunique": nunique,
-        "uniqueness_ratio": uniqueness_ratio,
-        "is_mixed_type": len(parsed_nums) > 0 and len(parsed_nums) < valid_count,
-        "classification_reason": f"Discrete category column with {nunique} unique value(s) across {valid_count} valid rows.",
-    }
+    return _result(
+        "Categorical",
+        f"Discrete category column with {nunique} unique value(s) across {valid_count} valid rows.",
+        is_mixed_type=len(parsed_nums) > 0 and len(parsed_nums) < valid_count,
+        confidence=0.84 if nunique <= max(12, int(0.5 * valid_count)) else 0.72,
+        signals={**base_signals, "avg_char_len": round(avg_char_len, 1), "avg_word_count": round(avg_word_count, 1)},
+    )
 
 
 def classify_all_columns(df: pd.DataFrame) -> Dict[str, Dict[str, Any]]:
@@ -951,6 +1315,9 @@ def compute_strategy_outcome(
             if not rem_nums.empty:
                 parsed_nums = rem_nums
         stats = _compute_numeric_distribution_stats(parsed_nums)
+        is_int_col = bool(
+            pd.api.types.is_integer_dtype(series) or _is_integer_valued_series(parsed_nums)
+        )
         group_info = _find_best_numeric_group_column(
             work_df, col_name, mask, col_classifications, parsed_nums, excluded_indices
         )
@@ -977,7 +1344,11 @@ def compute_strategy_outcome(
         avail.append({"key": "preserve_missing", "label": METHOD_LABELS["preserve_missing"]})
 
         if method_key is None:
-            if stats.get("valid_count", 0) < 3 or missing_pct >= 80.0:
+            if (
+                stats.get("valid_count", 0) < 3
+                or missing_pct >= 80.0
+                or bool(col_class.get("is_ambiguous"))
+            ):
                 selected_key = "preserve_missing"
             elif group_info is not None:
                 is_skewed_or_outlier = (
@@ -994,6 +1365,9 @@ def compute_strategy_outcome(
 
         supporting = {
             "semantic_type": semantic_type,
+            "strategy_kind": "statistical_estimation" if selected_key != "preserve_missing" else "preserve_missing",
+            "expected_dtype": "integer" if is_int_col else "float",
+            "is_integer_column": is_int_col,
             "valid_count": stats.get("valid_count", 0),
             "valid_values_count": stats.get("valid_count", 0),
             "missing_count": missing_count,
@@ -1008,9 +1382,14 @@ def compute_strategy_outcome(
             "outlier_count": stats.get("outlier_count"),
             "is_mixed_type": bool(col_class.get("is_mixed_type", False)),
             "non_numeric_values_ignored": non_numeric_cnt,
+            "classification_confidence": col_class.get("confidence", 0.90),
+            "is_ambiguous": bool(col_class.get("is_ambiguous", False)),
+            "ambiguity_reason": col_class.get("ambiguity_reason"),
+            "candidate_types": col_class.get("candidate_types", [semantic_type]),
         }
 
         if selected_key == "preserve_missing":
+            is_ambig_num = bool(col_class.get("is_ambiguous"))
             return {
                 "column": col_name,
                 "semantic_type": semantic_type,
@@ -1024,11 +1403,22 @@ def compute_strategy_outcome(
                 },
                 "available_methods": avail,
                 "reason": (
-                    f"Numerical column '{col_name}' has insufficient reliable evidence for imputation "
-                    f"(valid_count={stats.get('valid_count', 0)}, missing={missing_pct}%). "
-                    f"Preserving missing values avoids introducing artificial bias."
+                    (
+                        f"Column '{col_name}' has ambiguous numeric classification ({col_class.get('ambiguity_reason') or 'low confidence'}). "
+                        f"Preserving missing values for manual confirmation prevents unsafe numeric estimation."
+                    )
+                    if is_ambig_num
+                    else (
+                        f"Numerical column '{col_name}' has insufficient reliable evidence for imputation "
+                        f"(valid_count={stats.get('valid_count', 0)}, missing={missing_pct}%). "
+                        f"Preserving missing values avoids introducing artificial bias."
+                    )
                 ),
-                "rule_applied": "Numerical Low-Evidence Protection (valid_count < 3 or missing >= 80%)",
+                "rule_applied": (
+                    "Ambiguous Column Manual Confirmation Guard"
+                    if is_ambig_num
+                    else "Numerical Low-Evidence Protection (valid_count < 3 or missing >= 80%)"
+                ),
                 "calculation": f"valid_count={stats.get('valid_count', 0)}, missing_pct={missing_pct}%",
                 "supporting_stats": supporting,
                 "confidence": 0.90,
@@ -1106,7 +1496,7 @@ def compute_strategy_outcome(
                 "supporting_stats": supporting,
                 "confidence": 0.88 if group_info else 0.78,
                 "confidence_rationale": f"Conditional group {agg_word} accounts for subgroup distribution shifts across '{grp_col}'.",
-                "requires_manual_review": False,
+                "requires_manual_review": True,
             }
 
         if selected_key == "mean":
@@ -1116,6 +1506,8 @@ def compute_strategy_outcome(
                 f"(skewness={stats['skewness']}, IQR outliers={stats['outlier_count']}, n={stats['valid_count']}). "
                 f"Arithmetic mean ({mean_str}) accurately represents the distribution center."
             )
+            if is_int_col and "." in mean_str:
+                reason += f" Note: '{col_name}' contains whole integers while statistical mean is fractional ({mean_str}); manual confirmation prevents type/precision mismatch."
             if col_class.get("is_mixed_type") and non_numeric_cnt > 0:
                 reason += f" Note: {non_numeric_cnt} non-numeric entries in this mixed-type column were excluded from calculation."
             return {
@@ -1203,7 +1595,9 @@ def compute_strategy_outcome(
         )
 
         if method_key is None:
-            if missing_pct >= 30.0 or total_valid_cat < 3 or (mode_share < 0.35 and nunique_cat >= 4):
+            if col_class.get("is_ambiguous"):
+                selected_key = "preserve_missing"
+            elif missing_pct >= 30.0 or total_valid_cat < 3 or (mode_share < 0.35 and nunique_cat >= 4):
                 selected_key = "unknown"
             elif group_info is not None:
                 selected_key = "group_mode"
@@ -1214,6 +1608,7 @@ def compute_strategy_outcome(
 
         supporting = {
             "semantic_type": semantic_type,
+            "strategy_kind": "placeholder" if selected_key in ("unknown", "not_provided") else ("statistical_estimation" if selected_key in ("mode", "group_mode") else "preserve_missing"),
             "valid_count": total_valid_cat,
             "valid_values_count": total_valid_cat,
             "missing_count": missing_count,
@@ -1228,6 +1623,7 @@ def compute_strategy_outcome(
         }
 
         if selected_key == "preserve_missing":
+            is_ambig_cat = bool(col_class.get("is_ambiguous"))
             return {
                 "column": col_name,
                 "semantic_type": semantic_type,
@@ -1240,10 +1636,24 @@ def compute_strategy_outcome(
                     for r in row_numbers
                 },
                 "available_methods": avail,
-                "reason": f"Preserving missing values in categorical column '{col_name}' per selection/policy.",
-                "rule_applied": "Categorical Missing Preservation",
+                "reason": (
+                    f"Column '{col_name}' has ambiguous semantic classification ({col_class.get('ambiguity_reason') or 'mixed signals'}). "
+                    f"Preserving missing values for manual confirmation."
+                    if is_ambig_cat
+                    else f"Preserving missing values in categorical column '{col_name}' per selection/policy."
+                ),
+                "rule_applied": (
+                    "Ambiguous Column Manual Confirmation Guard"
+                    if is_ambig_cat
+                    else "Categorical Missing Preservation"
+                ),
                 "calculation": f"missing_count={missing_count}/{total_rows} ({missing_pct}%)",
-                "supporting_stats": supporting,
+                "supporting_stats": {
+                    **supporting,
+                    "classification_confidence": col_class.get("confidence", 0.85),
+                    "is_ambiguous": is_ambig_cat,
+                    "ambiguity_reason": col_class.get("ambiguity_reason"),
+                },
                 "confidence": 0.85,
                 "confidence_rationale": "Preserves exact missingness state without injecting artificial labels.",
                 "requires_manual_review": True,
@@ -1273,7 +1683,7 @@ def compute_strategy_outcome(
                 "supporting_stats": supporting,
                 "confidence": 0.82,
                 "confidence_rationale": "Avoids over-inflating an unrepresentative mode category.",
-                "requires_manual_review": False,
+                "requires_manual_review": True,
             }
 
         if selected_key == "group_mode" and any_group_col:
@@ -1334,7 +1744,7 @@ def compute_strategy_outcome(
                 "supporting_stats": supporting,
                 "confidence": 0.87 if group_info else 0.76,
                 "confidence_rationale": f"Category distribution strongly depends on '{grp_col}'.",
-                "requires_manual_review": False,
+                "requires_manual_review": True,
             }
 
         # Standard Mode imputation
@@ -1386,6 +1796,7 @@ def compute_strategy_outcome(
 
         supporting = {
             "semantic_type": semantic_type,
+            "strategy_kind": "statistical_estimation" if selected_key in ("ffill", "bfill") else "preserve_missing",
             "valid_count": valid_count,
             "missing_count": missing_count,
             "missing_percentage": missing_pct,
@@ -1469,6 +1880,7 @@ def compute_strategy_outcome(
 
         supporting = {
             "semantic_type": semantic_type,
+            "strategy_kind": "deterministic_recovery" if recovery else "preserve_missing",
             "valid_count": valid_count,
             "missing_count": missing_count,
             "missing_percentage": missing_pct,
@@ -1507,7 +1919,7 @@ def compute_strategy_outcome(
                 "supporting_stats": supporting,
                 "confidence": 0.90,
                 "confidence_rationale": "Exact 1-to-1 deterministic match found in other rows of the same entity.",
-                "requires_manual_review": True,
+                "requires_manual_review": False,
             }
 
         never_msg = (
@@ -1651,7 +2063,7 @@ def compute_strategy_outcome(
             "supporting_stats": supporting,
             "confidence": 0.84,
             "confidence_rationale": "Explicit non-fabricated marker preserves downstream text parsing.",
-            "requires_manual_review": False,
+            "requires_manual_review": True,
         }
 
     return {

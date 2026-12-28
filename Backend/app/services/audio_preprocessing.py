@@ -23,6 +23,7 @@ import av
 import numpy as np
 import soundfile as sf
 from scipy.fft import rfft, rfftfreq
+from scipy.signal import lfilter, lfilter_zi
 
 from app.services.audio_url_service import (
     SUPPORTED_AUDIO_EXTENSIONS,
@@ -87,6 +88,11 @@ PREFERRED_AUDIO_COLUMNS = (
     "file_path",
     "filepath",
     "path",
+)
+
+FILENAME_AUDIO_COLUMNS = (
+    "filename",
+    "file_name",
 )
 
 PREFERRED_TRANSCRIPT_COLUMNS = (
@@ -236,6 +242,40 @@ class _StreamingSignalAccumulator:
             for b in range(8)
         ]
 
+        # Spectral clarity band masks & narrowband tone tracking
+        self._low_mud_mask = (freqs >= 30.0) & (freqs < 300.0)
+        self._presence_mask = (freqs >= 300.0) & (freqs <= min(3500.0, nyq))
+        self._upper_clarity_mask = (freqs >= min(1200.0, nyq * 0.5)) & (freqs <= min(6000.0, nyq))
+        self._high_tone_mask = freqs >= 260.0
+        self.low_mud_power = 0.0
+        self.presence_power = 0.0
+        self.upper_clarity_power = 0.0
+        self.total_spec_power = 0.0
+        self.max_tone_bin_power = 0.0
+        self.total_high_tone_power = 0.0
+
+        # ITU-R BS.1770-4 K-weighting streaming filters (Stage 1 shelf + Stage 2 RLB high-pass)
+        fs = max(4000.0, float(self.sample_rate))
+        k1 = math.tan(math.pi * min(1681.974450955533, fs * 0.45) / fs)
+        vh = 10.0 ** (3.999843853973347 / 20.0)
+        vb = vh ** 0.4996667741545416
+        q1 = 0.7071752369554196
+        a0_1 = 1.0 + k1 / q1 + k1 * k1
+        self._kw_b1 = np.array(
+            [(vh + vb * k1 / q1 + k1 * k1) / a0_1, 2.0 * (k1 * k1 - vh) / a0_1, (vh - vb * k1 / q1 + k1 * k1) / a0_1],
+            dtype=np.float64,
+        )
+        self._kw_a1 = np.array([1.0, 2.0 * (k1 * k1 - 1.0) / a0_1, (1.0 - k1 / q1 + k1 * k1) / a0_1], dtype=np.float64)
+        self._kw_zi1 = np.zeros(2, dtype=np.float64)
+
+        k2 = math.tan(math.pi * min(38.13547087602444, fs * 0.25) / fs)
+        q2 = 0.5003270373238773
+        a0_2 = 1.0 + k2 / q2 + k2 * k2
+        self._kw_b2 = np.array([1.0 / a0_2, -2.0 / a0_2, 1.0 / a0_2], dtype=np.float64)
+        self._kw_a2 = np.array([1.0, 2.0 * (k2 * k2 - 1.0) / a0_2, (1.0 - k2 / q2 + k2 * k2) / a0_2], dtype=np.float64)
+        self._kw_zi2 = np.zeros(2, dtype=np.float64)
+        self.kw_sum_squares = 0.0
+
     def update(self, chunk: np.ndarray) -> None:
         """Accumulate metrics from one audio chunk shape (N,) or (N, C) in float32."""
         if chunk.size == 0:
@@ -259,6 +299,12 @@ class _StreamingSignalAccumulator:
 
         self.clipped_samples += int(np.count_nonzero(abs_mono >= CLIPPING_THRESHOLD))
         self.sum_squares += float(np.sum(mono.astype(np.float64) ** 2))
+        try:
+            k_stage1, self._kw_zi1 = lfilter(self._kw_b1, self._kw_a1, mono.astype(np.float64), zi=self._kw_zi1)
+            k_stage2, self._kw_zi2 = lfilter(self._kw_b2, self._kw_a2, k_stage1, zi=self._kw_zi2)
+            self.kw_sum_squares += float(np.sum(k_stage2 ** 2))
+        except Exception:
+            self.kw_sum_squares += float(np.sum(mono.astype(np.float64) ** 2))
 
         # 25 ms subframe analysis for silence percentage & noise floor
         sub_len = max(64, int(round(self.sample_rate * 0.025)))
@@ -299,6 +345,19 @@ class _StreamingSignalAccumulator:
             frames = combined[:usable].reshape(-1, hop)
             specs = np.abs(rfft(frames, axis=1)) ** 2
             frame_count = specs.shape[0]
+            self.total_spec_power += float(np.sum(specs))
+            if np.any(self._low_mud_mask):
+                self.low_mud_power += float(np.sum(specs[:, self._low_mud_mask]))
+            if np.any(self._presence_mask):
+                self.presence_power += float(np.sum(specs[:, self._presence_mask]))
+            if np.any(self._upper_clarity_mask):
+                self.upper_clarity_power += float(np.sum(specs[:, self._upper_clarity_mask]))
+            if np.any(self._high_tone_mask):
+                hi_specs = specs[:, self._high_tone_mask]
+                self.total_high_tone_power += float(np.sum(hi_specs))
+                peak_per_bin = float(np.max(np.mean(hi_specs, axis=0))) * frame_count
+                if peak_per_bin > self.max_tone_bin_power:
+                    self.max_tone_bin_power = peak_per_bin
             band_pow = np.column_stack(
                 [specs[:, mask].sum(axis=1) if np.any(mask) else np.zeros(frame_count) for mask in self._band_masks]
             )
@@ -354,12 +413,45 @@ class _StreamingSignalAccumulator:
         duration_sec = round(self.total_samples / float(self.sample_rate), 4)
         rms = math.sqrt(self.sum_squares / float(self.total_samples))
         rms_db = round(max(-120.0, 20.0 * math.log10(max(rms, 1e-10))), 2)
+        kw_mean_sq = max(self.kw_sum_squares / float(self.total_samples), 1e-12)
+        loudness_lufs = round(max(-120.0, -0.691 + 10.0 * math.log10(kw_mean_sq)), 2)
         silence_pct = round(min(100.0, 100.0 * self.silent_samples / float(self.total_samples)), 2)
         clipping_pct = round(min(100.0, 100.0 * self.clipped_samples / float(self.total_samples)), 3)
 
         noise_floor_db: Optional[float] = None
         if len(self.frame_rms_db) >= 5:
             noise_floor_db = round(float(np.percentile(self.frame_rms_db, 10)), 2)
+        estimated_snr_db: Optional[float] = (
+            round(rms_db - noise_floor_db, 2) if noise_floor_db is not None else None
+        )
+
+        tot_spec = max(self.total_spec_power, 1e-12)
+        low_mud_ratio = round(self.low_mud_power / tot_spec, 4)
+        presence_ratio = round(self.presence_power / tot_spec, 4)
+        upper_clarity_ratio = round(self.upper_clarity_power / tot_spec, 4)
+        tonality_ratio = (
+            round(self.max_tone_bin_power / max(self.total_high_tone_power, 1e-12), 4)
+            if self.total_high_tone_power > 0
+            else 0.0
+        )
+        is_pure_tone = bool(tonality_ratio >= 0.55 and low_mud_ratio < 0.45)
+
+        if silence_pct >= 99.0 or self.total_spec_power <= 1e-12:
+            clarity_score = 0.0
+        elif is_pure_tone:
+            snr_part = min(1.0, max(0.0, ((estimated_snr_db if estimated_snr_db is not None else 25.0) + 5.0) / 35.0))
+            clarity_score = round(max(0.0, min(100.0, 72.0 + 25.0 * snr_part - min(30.0, clipping_pct * 4.0))), 1)
+        else:
+            snr_norm = (
+                min(1.0, max(0.0, (estimated_snr_db - 2.0) / 28.0))
+                if estimated_snr_db is not None
+                else 0.65
+            )
+            articulation_norm = min(1.0, (presence_ratio * 0.65 + upper_clarity_ratio * 1.15) / 0.55)
+            mud_penalty = max(0.0, (low_mud_ratio - 0.55) * 18.0)
+            clip_penalty = min(25.0, clipping_pct * 4.0)
+            raw_clarity = 14.0 + snr_norm * 36.0 + articulation_norm * 48.0 - mud_penalty - clip_penalty
+            clarity_score = round(max(0.0, min(100.0, raw_clarity)), 1)
 
         if self.total_expected_frames:
             peaks = [round(min(1.0, max(0.0, float(v))), 4) for v in self.wave_bins]
@@ -374,9 +466,16 @@ class _StreamingSignalAccumulator:
             "duration_seconds": duration_sec,
             "peak_amplitude": round(min(1.0, max(0.0, float(self.peak_amp))), 4),
             "rms_volume_db": rms_db,
+            "loudness_lufs": loudness_lufs,
             "silence_pct": silence_pct,
             "clipping_pct": clipping_pct,
             "noise_floor_db": noise_floor_db,
+            "estimated_snr_db": estimated_snr_db,
+            "clarity_score": clarity_score,
+            "low_mud_ratio": low_mud_ratio,
+            "presence_ratio": presence_ratio,
+            "upper_clarity_ratio": upper_clarity_ratio,
+            "is_pure_tone": is_pure_tone,
             "waveform_peaks": peaks,
             "audio_fingerprint": self._compute_fingerprint_hex(),
         }
@@ -570,10 +669,17 @@ def inspect_single_audio_file(
             "channels": channels,
             "bit_depth": bit_depth,
             "rms_volume_db": signal_stats["rms_volume_db"],
+            "loudness_lufs": signal_stats.get("loudness_lufs"),
             "peak_amplitude": signal_stats["peak_amplitude"],
             "silence_pct": signal_stats["silence_pct"],
             "clipping_pct": signal_stats["clipping_pct"],
             "noise_floor_db": signal_stats["noise_floor_db"],
+            "estimated_snr_db": signal_stats.get("estimated_snr_db"),
+            "clarity_score": signal_stats.get("clarity_score"),
+            "low_mud_ratio": signal_stats.get("low_mud_ratio"),
+            "presence_ratio": signal_stats.get("presence_ratio"),
+            "upper_clarity_ratio": signal_stats.get("upper_clarity_ratio"),
+            "is_pure_tone": signal_stats.get("is_pure_tone"),
         },
         "error_reason": None,
     }
@@ -608,7 +714,27 @@ def detect_audio_columns(
 ) -> Dict[str, Any]:
     """Identify audio reference column, optional transcript, speaker, and label columns."""
     available_set = {p.replace("\\", "/").lstrip("./") for p in (available_audio_paths or [])}
-    available_basenames = {posixpath.basename(p).lower(): p for p in available_set}
+    available_lower_map = {p.lower(): p for p in available_set}
+    available_basenames: Dict[str, List[str]] = {}
+    for p in available_set:
+        available_basenames.setdefault(posixpath.basename(p).lower(), []).append(p)
+
+    def _resolve_local_match(val_str: str) -> Optional[str]:
+        norm_v = posixpath.normpath(val_str.replace("\\", "/")).lstrip("./")
+        if norm_v in available_set:
+            return norm_v
+        low_v = norm_v.lower()
+        if low_v in available_lower_map:
+            return available_lower_map[low_v]
+        for low_key, orig_p in available_lower_map.items():
+            if low_key.endswith("/" + low_v):
+                return orig_p
+        base_matches = available_basenames.get(posixpath.basename(low_v), [])
+        if len(base_matches) == 1:
+            return base_matches[0]
+        if base_matches:
+            return base_matches[0]
+        return None
 
     audio_col: Optional[str] = requested_audio_col if requested_audio_col in columns else None
     matched_count_best = 0
@@ -622,17 +748,16 @@ def detect_audio_columns(
                 continue
             ext_hits = sum(1 for v in non_null if _looks_like_audio_ref(v))
             url_hits = sum(1 for v in non_null if is_http_or_https_url(v))
-            match_hits = 0
-            for v in non_null:
-                norm_v = v.replace("\\", "/").lstrip("./")
-                if norm_v in available_set or posixpath.basename(norm_v).lower() in available_basenames:
-                    match_hits += 1
+            match_hits = sum(1 for v in non_null if _resolve_local_match(v) is not None)
             col_low = col.strip().lower()
-            name_bonus = (
-                2.5
-                if col_low in PREFERRED_AUDIO_COLUMNS
-                else (1.2 if ("audio" in col_low or "speech" in col_low or "recording" in col_low or "sound" in col_low) else 0.0)
-            )
+            if col_low in PREFERRED_AUDIO_COLUMNS:
+                name_bonus = 2.5
+            elif col_low in FILENAME_AUDIO_COLUMNS:
+                name_bonus = 1.8
+            elif "audio" in col_low or "speech" in col_low or "recording" in col_low or "sound" in col_low:
+                name_bonus = 1.2
+            else:
+                name_bonus = 0.0
             score = (ext_hits / len(non_null)) * 3.5 + (match_hits / len(non_null)) * 5.0 + name_bonus
             if (ext_hits > 0 or match_hits > 0 or (col_low in PREFERRED_AUDIO_COLUMNS and url_hits > 0)) and score > best_score:
                 best_score = score
@@ -641,10 +766,26 @@ def detect_audio_columns(
     else:
         for r in rows[:200]:
             v = r.get(audio_col)
-            if v is not None:
-                norm_v = str(v).strip().replace("\\", "/").lstrip("./")
-                if norm_v in available_set or posixpath.basename(norm_v).lower() in available_basenames:
-                    matched_count_best += 1
+            if v is not None and _resolve_local_match(str(v).strip()) is not None:
+                matched_count_best += 1
+
+    matched_paths_seen: Set[str] = set()
+    missing_audio_refs: List[str] = []
+    if audio_col and available_set:
+        for idx, r in enumerate(rows[:200], start=1):
+            raw_v = r.get(audio_col)
+            s_v = "" if raw_v is None else str(raw_v).strip()
+            if not s_v or s_v.lower() in NULL_AUDIO_TOKENS:
+                missing_audio_refs.append(f"row_{idx} (empty)")
+                continue
+            if is_http_or_https_url(s_v):
+                continue
+            matched_rel = _resolve_local_match(s_v)
+            if matched_rel is not None:
+                matched_paths_seen.add(matched_rel)
+            else:
+                missing_audio_refs.append(s_v)
+    unmatched_audio_files = sorted(p for p in available_set if p not in matched_paths_seen)
 
     transcript_col: Optional[str] = (
         requested_transcript_col
@@ -687,6 +828,10 @@ def detect_audio_columns(
         "speaker_column": speaker_col,
         "label_column": label_col,
         "sample_matched_audio": matched_count_best,
+        "missing_audio_count": len(missing_audio_refs),
+        "missing_audio_refs": missing_audio_refs[:15],
+        "unmatched_audio_count": len(unmatched_audio_files),
+        "unmatched_audio_files": unmatched_audio_files[:15],
     }
 
 
@@ -791,6 +936,13 @@ def ingest_audio_bundle(
 
             seen_rel: Set[str] = set()
             for raw_name, raw_bytes in files_payload:
+                norm_raw = (raw_name or "").replace("\\", "/").strip("/")
+                parts = [seg for seg in norm_raw.split("/") if seg and seg != "."]
+                if len(parts) > 1 and ".." not in parts and ":" not in parts[0]:
+                    rel_candidate = "/".join(sanitize_display_filename(seg) for seg in parts)
+                else:
+                    rel_candidate = sanitize_display_filename(raw_name)
+
                 clean_name = sanitize_display_filename(raw_name)
                 raw_target = resolve_safe_audio_member_path(raw_dir, clean_name)
                 if raw_target.exists():
@@ -810,11 +962,14 @@ def ingest_audio_bundle(
                     extracted_audio.extend(auds)
                     non_audio_files.extend(leftover)
                 else:
-                    rel_name = clean_name
+                    rel_name = rel_candidate
                     if rel_name in seen_rel:
-                        rel_name = f"{Path(clean_name).stem}_{len(seen_rel)}{Path(clean_name).suffix}"
+                        p_rel = Path(rel_candidate)
+                        parent = "" if str(p_rel.parent) in ("", ".") else f"{p_rel.parent.as_posix()}/"
+                        rel_name = f"{parent}{p_rel.stem}_{len(seen_rel)}{p_rel.suffix}"
                     seen_rel.add(rel_name)
                     target = resolve_safe_audio_member_path(extracted_dir, rel_name)
+                    target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(raw_bytes)
                     if ext in SUPPORTED_AUDIO_EXTENSIONS:
                         extracted_audio.append(rel_name)
@@ -831,10 +986,13 @@ def ingest_audio_bundle(
         chosen_lbl_col: Optional[str] = None
         meta_filename: Optional[str] = None
         meta_file_type: Optional[str] = None
+        matched_local_rels: Set[str] = set()
 
-        if (dataset_mode == "multimodal" and extracted_metadata) or (not extracted_audio and extracted_metadata):
+        if extracted_metadata:
             if not extracted_audio:
                 source_type = "url_multimodal" if dataset_mode == "multimodal" else "url_audio"
+            elif dataset_mode != "multimodal":
+                source_type = "zip"
 
             priority = {"csv": 0, "xlsx": 1, "xls": 2, "json": 3, "jsonl": 4}
             extracted_metadata.sort(key=lambda p: (priority.get(Path(p).suffix.lower().lstrip("."), 9), p))
@@ -859,9 +1017,21 @@ def ingest_audio_bundle(
                 chosen_spk_col = detected_cols["speaker_column"]
                 chosen_lbl_col = detected_cols["label_column"]
             else:
-                chosen_trn_col = selected_transcript_column or None
-                chosen_spk_col = selected_speaker_column or None
-                chosen_lbl_col = selected_label_column or None
+                chosen_trn_col = (
+                    selected_transcript_column
+                    if selected_transcript_column is not None
+                    else detected_cols["transcript_column"]
+                ) or None
+                chosen_spk_col = (
+                    selected_speaker_column
+                    if selected_speaker_column is not None
+                    else detected_cols["speaker_column"]
+                ) or None
+                chosen_lbl_col = (
+                    selected_label_column
+                    if selected_label_column is not None
+                    else detected_cols["label_column"]
+                ) or None
 
             rel_lookup: Dict[str, str] = {}
             basename_lookup: Dict[str, List[str]] = {}
@@ -1061,6 +1231,8 @@ def ingest_audio_bundle(
                         continue
 
                     if disk_path is not None and disk_path.is_file():
+                        if matched_rel:
+                            matched_local_rels.add(matched_rel)
                         ext = Path(disk_path).suffix.lower().lstrip(".")
                         meta = inspect_single_audio_file(disk_path, declared_extension=ext)
                         records.append(
@@ -1183,6 +1355,15 @@ def ingest_audio_bundle(
 
         stats = _compute_audio_stats(records)
         stats["non_audio_files_count"] = len(non_audio_files)
+        if extracted_metadata:
+            unmatched_local = [p for p in sorted(extracted_audio) if p not in matched_local_rels]
+            missing_refs = [
+                (r.relative_path or r.filename) for r in records if not r.audio_exists
+            ]
+            stats["matched_audio_files"] = len(matched_local_rels)
+            stats["unmatched_audio_files_count"] = len(unmatched_local)
+            stats["unmatched_audio_files"] = unmatched_local[:25]
+            stats["missing_audio_refs"] = missing_refs[:25]
         return PreprocessedAudioDataset(
             dataset_mode=dataset_mode,
             source_type=source_type,

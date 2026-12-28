@@ -144,3 +144,11 @@ export async function fetchAuthorizedAudioBlobUrl(datasetId, recordId) {
   });
   return window.URL.createObjectURL(response.data);
 }
+
+export async function fetchAuthorizedAudioPathBlobUrl(apiPath) {
+  const normalized = apiPath.startsWith('/api/') ? apiPath.slice(4) : apiPath;
+  const response = await api.get(normalized, {
+    responseType: 'blob',
+  });
+  return window.URL.createObjectURL(response.data);
+}

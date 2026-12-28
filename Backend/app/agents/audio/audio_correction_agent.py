@@ -154,44 +154,81 @@ class AudioCorrectionAgent:
                     recommended_action = "trim_silence"
                     suggested_value = "-45.0 dBFS"
                     confidence = 0.89
-                    requires_manual_review = False
-                    expected_impact = "Trims excess leading/trailing silence in cleaned copy while preserving original audio."
+                    requires_manual_review = True
+                    expected_impact = (
+                        "Detects unnecessary leading/trailing/long internal silence and trims with user approval while preserving original audio."
+                    )
                 available_actions = [
-                    {"key": "trim_silence", "label": "Trim Silence"},
+                    {"key": "trim_silence", "label": "Trim Unnecessary Silence"},
                     {"key": "replace_audio", "label": "Replace Audio"},
                     {"key": "remove_row", "label": "Remove Row"},
-                    {"key": "skip_record", "label": "Skip Record"},
+                    {"key": "skip_record", "label": "Keep Original / Skip"},
                 ]
-            elif itype in {"abnormal_low_volume", "abnormal_high_volume"}:
+            elif itype == "abnormal_low_volume":
                 recommended_action = "normalize_volume"
-                suggested_value = "-20.0 dBFS"
+                suggested_value = "-20.0 LUFS"
                 confidence = 0.91
                 requires_manual_review = False
-                expected_impact = "Applies safe loudness normalization (-20.0 dBFS RMS, -1.0 dBFS peak ceiling) to cleaned copy."
+                expected_impact = (
+                    "Applies safe loudness normalization (-20.0 LUFS, -1.0 dBFS peak ceiling) to enhanced copy."
+                )
                 available_actions = [
-                    {"key": "normalize_volume", "label": "Normalize Volume (-20 dBFS)"},
+                    {"key": "normalize_volume", "label": "Normalize Loudness (-20 LUFS)"},
+                    {"key": "skip_record", "label": "Skip Record"},
+                    {"key": "reject", "label": "Reject"},
+                ]
+            elif itype == "abnormal_high_volume":
+                recommended_action = "normalize_volume"
+                suggested_value = "-20.0 LUFS"
+                confidence = 0.91
+                requires_manual_review = False
+                expected_impact = (
+                    "Safely reduces loudness (-20.0 LUFS, -1.0 dBFS peak ceiling) without clipping on enhanced copy."
+                )
+                available_actions = [
+                    {"key": "normalize_volume", "label": "Reduce Loudness (-20 LUFS)"},
                     {"key": "skip_record", "label": "Skip Record"},
                     {"key": "reject", "label": "Reject"},
                 ]
             elif itype == "audio_clipping":
-                recommended_action = "declip_normalize"
-                suggested_value = "-1.5 dBFS"
-                confidence = 0.87
-                requires_manual_review = False
-                expected_impact = "Applies headroom attenuation and soft peak limiting on cleaned copy."
+                recommended_action = "manual_review"
+                suggested_value = None
+                confidence = 0.72
+                requires_manual_review = True
+                expected_impact = (
+                    "Flags clipped audio for manual review or replacement because lost peak information cannot reliably be recovered."
+                )
                 available_actions = [
-                    {"key": "declip_normalize", "label": "Declip & Normalize (-1.5 dBFS)"},
+                    {"key": "manual_review", "label": "Flag for Manual Review"},
                     {"key": "replace_audio", "label": "Replace Audio"},
-                    {"key": "skip_record", "label": "Skip Record"},
+                    {"key": "declip_normalize", "label": "Attenuate Headroom Only (-1.5 dBFS; unrecovered peaks)"},
+                    {"key": "skip_record", "label": "Keep Original / Skip"},
+                    {"key": "remove_row", "label": "Remove Row"},
                 ]
             elif itype == "high_background_noise":
                 recommended_action = "denoise_and_normalize"
-                suggested_value = "highpass+gate"
-                confidence = 0.78
-                requires_manual_review = True
-                expected_impact = "Applies gentle high-pass filtering & noise-gate smoothing on cleaned copy."
+                suggested_value = "spectral_denoise (-20 LUFS)"
+                confidence = 0.88
+                requires_manual_review = False
+                expected_impact = (
+                    "Applies spectral noise reduction, high-pass rumble removal, and -20.0 LUFS loudness normalization on enhanced copy."
+                )
                 available_actions = [
-                    {"key": "denoise_and_normalize", "label": "Denoise & Normalize"},
+                    {"key": "denoise_and_normalize", "label": "Apply Noise Reduction (-20 LUFS)"},
+                    {"key": "replace_audio", "label": "Replace Audio"},
+                    {"key": "skip_record", "label": "Skip Record"},
+                    {"key": "remove_row", "label": "Remove Row"},
+                ]
+            elif itype == "low_signal_clarity":
+                recommended_action = "enhance_clarity"
+                suggested_value = "conservative_eq (-20 LUFS)"
+                confidence = 0.86
+                requires_manual_review = False
+                expected_impact = (
+                    "Applies conservative high-pass cleanup and gentle presence EQ without artificial distortion on enhanced copy."
+                )
+                available_actions = [
+                    {"key": "enhance_clarity", "label": "Apply Conservative Clarity Enhancement"},
                     {"key": "replace_audio", "label": "Replace Audio"},
                     {"key": "skip_record", "label": "Skip Record"},
                     {"key": "remove_row", "label": "Remove Row"},

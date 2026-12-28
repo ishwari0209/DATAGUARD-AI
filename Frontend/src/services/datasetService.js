@@ -91,7 +91,10 @@ export async function checkApiHealth() {
   return response.data;
 }
 
-export async function uploadUnifiedDataset(fileOrFiles, { datasetName = '', onUploadProgress } = {}) {
+export async function uploadUnifiedDataset(
+  fileOrFiles,
+  { datasetName = '', delimiter = '', onUploadProgress } = {}
+) {
   const formData = new FormData();
   const list = Array.isArray(fileOrFiles)
     ? fileOrFiles
@@ -102,10 +105,19 @@ export async function uploadUnifiedDataset(fileOrFiles, { datasetName = '', onUp
   if (list.length === 1) {
     formData.append('file', list[0]);
   } else {
-    list.forEach((f) => formData.append('files', f));
+    list.forEach((f) => {
+      const relName =
+        typeof f.webkitRelativePath === 'string' && f.webkitRelativePath.trim()
+          ? f.webkitRelativePath
+          : f.name;
+      formData.append('files', f, relName);
+    });
   }
   if (datasetName && datasetName.trim()) {
     formData.append('dataset_name', datasetName.trim());
+  }
+  if (delimiter) {
+    formData.append('delimiter', delimiter);
   }
 
   const response = await api.post('/datasets/unified/upload', formData, {
@@ -132,6 +144,13 @@ export async function getClassificationStatus(pendingId) {
 
 export async function retryDatasetClassification(pendingId) {
   const response = await api.post(`/datasets/unified/${pendingId}/retry`);
+  return response.data;
+}
+
+export async function previewCsvDelimiter(pendingId, delimiter) {
+  const response = await api.post(`/datasets/unified/${pendingId}/preview-delimiter`, {
+    delimiter,
+  });
   return response.data;
 }
 

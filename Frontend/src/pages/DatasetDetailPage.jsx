@@ -164,6 +164,8 @@ export default function DatasetDetailPage() {
             columns={data.columns}
             rows={data.rows}
             previewRowCount={data.preview_row_count}
+            csvDelimiter={data.csv_delimiter}
+            csvDelimiterLabel={data.csv_delimiter_label}
           />
         )}
       </PageTransition>
